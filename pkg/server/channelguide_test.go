@@ -272,3 +272,27 @@ func TestChannelGuidesForgetOld(t *testing.T) {
 		t.Error("an answer of yesterday is still kept")
 	}
 }
+
+// Media servers refresh their guide every hour at most: each refresh gets
+// the provider's latest programmes, the downloads of one refresh share them.
+func TestTunerGuideRefreshed(t *testing.T) {
+	p := newProvider(t)
+	var calls asked
+	p.table = calls.of(func(string) (int, string) { return http.StatusOK, table(listing("New", 1, 2)) })
+	remote, _ := url.Parse("")
+	c, err := NewServer(&config.ProxyConfig{
+		HostConfig:    &config.HostConfiguration{Hostname: "proxy.example", Port: 8080},
+		XtreamBaseURL: p.URL, XtreamUser: xUser, XtreamPassword: xPass,
+		User: user, Password: pass, RemoteURL: remote,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for age, want := range map[time.Duration]string{10 * time.Minute: "Kept", 59 * time.Minute: "New"} {
+		c.channelGuides.byNumber = map[string]channelGuide{"1": {programmes: []programme{{title: "Kept"}}, at: time.Now().Add(-age)}}
+		got, err := c.channelProgrammes(t.Context(), http.Header{}, "1", true)
+		if err != nil || len(got) != 1 || got[0].title != want {
+			t.Errorf("an answer %s old: %v, %v, want %s", age, got, err, want)
+		}
+	}
+}
