@@ -26,6 +26,7 @@ package hls
 import (
 	"bytes"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -37,6 +38,44 @@ func IsPlaylist(start []byte) bool {
 	start = bytes.TrimPrefix(start, []byte("\xEF\xBB\xBF"))
 	start = bytes.TrimLeft(start, " \t\r\n")
 	return bytes.HasPrefix(start, []byte(header))
+}
+
+// BestVariant is the place, from 0, of the best quality a master playlist
+// offers: the largest picture, then the highest bandwidth, then the first
+// listed. It answers false for a playlist that offers no choice of quality.
+func BestVariant(playlist []byte) (int, bool) {
+	best, bestHeight, bestBandwidth := -1, 0, 0
+	place, height, bandwidth := 0, 0, 0
+	announced := false
+	for _, line := range strings.Split(string(playlist), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"):
+			announced = true
+			_, size, _ := strings.Cut(attribute(line, "RESOLUTION="), "x")
+			height, _ = strconv.Atoi(size)
+			bandwidth, _ = strconv.Atoi(attribute(line, "BANDWIDTH="))
+		case line == "" || strings.HasPrefix(line, "#") || !announced:
+		default:
+			// the address of the quality announced above
+			if best < 0 || height > bestHeight || height == bestHeight && bandwidth > bestBandwidth {
+				best, bestHeight, bestBandwidth = place, height, bandwidth
+			}
+			place++
+			announced = false
+		}
+	}
+	return best, best >= 0
+}
+
+// attribute is the value of a tag's unquoted attribute, "" without it.
+func attribute(line, attr string) string {
+	i := indexAttribute(line, attr)
+	if i < 0 {
+		return ""
+	}
+	value, _, _ := strings.Cut(line[i+len(attr):], ",")
+	return strings.TrimSpace(value)
 }
 
 // Rewrite returns the playlist with each address replaced by wrap's answer

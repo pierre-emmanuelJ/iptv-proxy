@@ -154,6 +154,46 @@ func TestTunerRemuxesHLS(t *testing.T) {
 	}
 }
 
+// Of a channel offered in several qualities, the tuner plays the best one
+// alone, with its sound, whether the sound is in its segments or apart.
+func TestTunerPlaysTheBestQuality(t *testing.T) {
+	p := newProvider(t)
+	ffmpeg := withHLS(t, p)
+	p.mu.Lock()
+	dir := p.hlsDir
+	p.mu.Unlock()
+	for name, args := range map[string][]string{
+		"small":   {"-f", "lavfi", "-i", "testsrc=duration=4:size=48x32:rate=10", "-f", "lavfi", "-i", "sine=duration=4", "-c:v", "mpeg2video", "-c:a", "mp2"},
+		"picture": {"-f", "lavfi", "-i", "testsrc=duration=4:size=96x64:rate=10", "-c:v", "mpeg2video"},
+		"sound":   {"-f", "lavfi", "-i", "sine=duration=4", "-c:a", "mp2"},
+	} {
+		args = append([]string{"-hide_banner", "-loglevel", "error"}, args...)
+		args = append(args, "-f", "hls", "-hls_time", "1", "-hls_list_size", "0", filepath.Join(dir, name+".m3u8"))
+		if out, err := exec.Command(ffmpeg, args...).CombinedOutput(); err != nil {
+			t.Fatalf("making %s: %v: %s", name, err, out)
+		}
+	}
+	const small = "#EXT-X-STREAM-INF:BANDWIDTH=100000,RESOLUTION=48x32\nsmall.m3u8\n"
+	for name, playlist := range map[string]string{
+		// the best quality is the one with two languages
+		"together.m3u8": "#EXTM3U\n" + small + "#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=96x64\nindex.m3u8\n" + small,
+		"apart.m3u8": "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"fr\",DEFAULT=YES,URI=\"sound.m3u8\"\n" + small +
+			"#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=96x64,AUDIO=\"a\"\npicture.m3u8\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(playlist), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := "#EXTM3U\n#EXTINF:-1,Together\n" + p.URL + "/hlsfiles/together.m3u8\n#EXTINF:-1,Apart\n" + p.URL + "/hlsfiles/apart.m3u8\n"
+	tuner := m3uTuner(t, p, list, ffmpeg)
+	for channel, want := range map[string]string{"/auto/v1": "video,audio,audio", "/auto/v2": "video,audio"} {
+		status, start := readStart(t, tuner+channel, 64<<10)
+		if got := streamsOf(t, start); status != http.StatusOK || got != want {
+			t.Errorf("%s: status %d, streams %q, want %q", channel, status, got, want)
+		}
+	}
+}
+
 // An Xtream account that serves HLS only is asked for HLS, which plays as
 // MPEG-TS on the tuner.
 func TestTunerHLSOnlyAccount(t *testing.T) {
@@ -287,7 +327,7 @@ func TestFFmpegTooShort(t *testing.T) {
 	if err := c.setupFFmpeg(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.ffmpegTS(t.Context(), "http://provider.example/live.m3u8", ""); err == nil || !strings.Contains(err.Error(), "ffmpeg gave no stream") {
+	if _, err := c.ffmpegTS(t.Context(), "http://provider.example/live.m3u8", "", "0"); err == nil || !strings.Contains(err.Error(), "ffmpeg gave no stream") {
 		t.Errorf("error: %v", err)
 	}
 }

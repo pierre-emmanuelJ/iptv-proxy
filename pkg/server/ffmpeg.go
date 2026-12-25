@@ -67,6 +67,9 @@ func (c *Config) setupFFmpeg() error {
 	return nil
 }
 
+// playlistBytes is how much of a playlist is read to choose its quality.
+const playlistBytes = 1 << 20
+
 // remuxHLS turns an HLS playlist the provider answered into MPEG-TS, read
 // by ffmpeg, which asks for the playlist itself. Any other answer is passed
 // on as it is.
@@ -77,8 +80,12 @@ func (c *Config) remuxHLS(ctx context.Context, resp *http.Response, header http.
 		resp.Body = peeked{body, resp.Body}
 		return resp, nil
 	}
+	playlist, err := io.ReadAll(io.LimitReader(body, playlistBytes))
 	_ = resp.Body.Close()
-	stream, err := c.ffmpegTS(ctx, resp.Request.URL.String(), header.Get("User-Agent"))
+	if err != nil {
+		return nil, err
+	}
+	stream, err := c.ffmpegTS(ctx, resp.Request.URL.String(), header.Get("User-Agent"), tracksOf(playlist))
 	if err != nil {
 		return nil, err
 	}
@@ -96,15 +103,27 @@ type peeked struct {
 	io.Closer
 }
 
-// ffmpegTS starts ffmpeg on an HLS address and returns its MPEG-TS once it
-// gave some. Closing it stops ffmpeg.
-func (c *Config) ffmpegTS(ctx context.Context, address, userAgent string) (io.ReadCloser, error) {
+// tracksOf names, as ffmpeg does, the tracks to take from a playlist. ffmpeg
+// presents each quality of a master playlist as a program, numbered in the
+// playlist's order, which holds the quality's own sound or the one it shares
+// with the others: the best one is taken, not a picture of each. The
+// programs left out are not downloaded.
+func tracksOf(playlist []byte) string {
+	if best, ok := hls.BestVariant(playlist); ok {
+		return fmt.Sprintf("0:p:%d", best)
+	}
+	return "0"
+}
+
+// ffmpegTS starts ffmpeg on an HLS address and returns the MPEG-TS of the
+// given tracks once it gave some. Closing it stops ffmpeg.
+func (c *Config) ffmpegTS(ctx context.Context, address, userAgent, tracks string) (io.ReadCloser, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	args := []string{"-hide_banner", "-nostdin", "-loglevel", "error"}
 	if userAgent != "" {
 		args = append(args, "-user_agent", userAgent)
 	}
-	args = append(args, "-i", address, "-map", "0:v?", "-map", "0:a?", "-c", "copy", "-f", "mpegts", "pipe:1")
+	args = append(args, "-i", address, "-map", tracks+":v?", "-map", tracks+":a?", "-c", "copy", "-f", "mpegts", "pipe:1")
 	// the operator's ffmpeg, with no shell, on an address the proxy just
 	// fetched over http(s): it cannot pass for an option
 	cmd := exec.CommandContext(ctx, c.ffmpeg, args...) // nolint: gosec
