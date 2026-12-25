@@ -67,10 +67,17 @@ type Hub struct {
 	// Stall is how long a provider may send nothing before its connection
 	// is taken for dead and opened again. Zero waits forever.
 	Stall time.Duration
-	// Backlog is how many chunks may wait for a client. A client that falls
-	// further behind is dropped: it must not hold the others back, nor
-	// grow the proxy's memory.
+	// Backlog is how many bytes may wait for a client: a player that has
+	// enough in its own buffer stops reading for a while. When a client is
+	// further behind, the provider is read at its pace if it is the only
+	// one. It must not hold others back: with them, it skips to what comes
+	// now, or is dropped if the stream is not one that can be joined
+	// anywhere (MPEG-TS can).
 	Backlog int
+	// Patience is how long a client that far behind may take nothing at all
+	// before it is dropped: the provider's connection is not kept for a
+	// player that is gone.
+	Patience time.Duration
 
 	mu      sync.Mutex
 	streams map[string]*stream
@@ -79,11 +86,12 @@ type Hub struct {
 // NewHub returns a hub with sensible defaults.
 func NewHub() *Hub {
 	return &Hub{
-		Retries: []time.Duration{0, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second},
-		Healthy: 10 * time.Second,
-		Stall:   20 * time.Second,
-		Backlog: 256, // about 16 MB at most: a few seconds of a high bitrate stream
-		streams: map[string]*stream{},
+		Retries:  []time.Duration{0, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second},
+		Healthy:  10 * time.Second,
+		Stall:    20 * time.Second,
+		Backlog:  32 << 20, // 20 seconds of a high bitrate stream, or what some providers send at once
+		Patience: time.Minute,
+		streams:  map[string]*stream{},
 	}
 }
 
@@ -98,12 +106,24 @@ type Subscription struct {
 	Header http.Header
 	// C delivers the stream. It is closed when the stream ends for this
 	// client: the provider is gone for good, or the client fell too far
-	// behind.
+	// behind (see Hub.Backlog).
 	C <-chan []byte
 
 	hub    *Hub
 	stream *stream
 	ch     chan []byte
+	// left is closed when the client leaves; wake tells deliver there is
+	// something new.
+	left chan struct{}
+	wake chan struct{}
+
+	// guarded by hub.mu
+	gone    bool // the client left
+	over    bool // nothing more comes after the queue
+	queue   [][]byte
+	queued  int       // bytes in queue
+	offered bool      // a chunk is offered to the client
+	since   time.Time // since when the client is waited for
 }
 
 // Close leaves the stream. The provider's stream is closed with its last
@@ -111,7 +131,69 @@ type Subscription struct {
 func (s *Subscription) Close() {
 	s.hub.mu.Lock()
 	defer s.hub.mu.Unlock()
+	if !s.gone {
+		s.gone = true
+		close(s.left)
+	}
 	s.stream.remove(s)
+}
+
+// deliver hands the queue to the client.
+func (s *Subscription) deliver() {
+	defer close(s.ch)
+	for {
+		s.hub.mu.Lock()
+		s.offered = false
+		if len(s.queue) == 0 {
+			over := s.over
+			s.hub.mu.Unlock()
+			if over {
+				return
+			}
+			select {
+			case <-s.wake:
+				continue
+			case <-s.left:
+				return
+			}
+		}
+		chunk := s.queue[0]
+		s.queue[0] = nil
+		s.queue = s.queue[1:]
+		s.queued -= len(chunk)
+		s.offered, s.since = true, time.Now()
+		s.hub.mu.Unlock()
+		signal(s.stream.room)
+
+		select {
+		case s.ch <- chunk:
+		case <-s.left:
+			return
+		}
+	}
+}
+
+// push queues a chunk. hub.mu must be held.
+func (s *Subscription) push(chunk []byte) {
+	if !s.offered && len(s.queue) == 0 {
+		s.since = time.Now() // it was waiting for the provider until now
+	}
+	s.queue = append(s.queue, chunk)
+	s.queued += len(chunk)
+	signal(s.wake)
+}
+
+// full tells whether chunk is too much for the queue. hub.mu must be held.
+func (s *Subscription) full(chunk []byte) bool {
+	return len(s.queue) > 0 && s.queued+len(chunk) > s.hub.Backlog
+}
+
+// signal wakes whoever waits on c, now or next.
+func signal(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
 }
 
 type stream struct {
@@ -137,6 +219,10 @@ type stream struct {
 	cancel     context.CancelFunc
 	connCancel context.CancelFunc
 
+	// room tells broadcast that a client took something, or that another
+	// one came.
+	room chan struct{}
+
 	// guarded by hub.mu
 	subs  map[*Subscription]struct{}
 	ended bool
@@ -160,7 +246,7 @@ func (h *Hub) Join(key string, open Source) (*Subscription, *http.Response, erro
 		h.mu.Lock()
 		st, exists := h.streams[key]
 		if !exists {
-			st = &stream{hub: h, key: key, open: open, ready: make(chan struct{}), subs: map[*Subscription]struct{}{}}
+			st = &stream{hub: h, key: key, open: open, ready: make(chan struct{}), room: make(chan struct{}, 1), subs: map[*Subscription]struct{}{}}
 			h.streams[key] = st
 			h.mu.Unlock()
 			return st.start()
@@ -274,9 +360,12 @@ func (st *stream) add() *Subscription {
 	if st.ended {
 		return nil
 	}
-	ch := make(chan []byte, st.hub.Backlog)
-	sub := &Subscription{Header: st.header.Clone(), C: ch, hub: st.hub, stream: st, ch: ch}
+	ch := make(chan []byte)
+	sub := &Subscription{Header: st.header.Clone(), C: ch, hub: st.hub, stream: st, ch: ch,
+		left: make(chan struct{}), wake: make(chan struct{}, 1), since: time.Now()}
 	st.subs[sub] = struct{}{}
+	go sub.deliver()
+	signal(st.room)
 	return sub
 }
 
@@ -287,7 +376,8 @@ func (st *stream) remove(sub *Subscription) {
 		return
 	}
 	delete(st.subs, sub)
-	close(sub.ch)
+	sub.over = true
+	signal(sub.wake)
 	if len(st.subs) == 0 {
 		st.end()
 	}
@@ -301,7 +391,8 @@ func (st *stream) end() {
 	st.ended = true
 	for sub := range st.subs {
 		delete(st.subs, sub)
-		close(sub.ch)
+		sub.over = true
+		signal(sub.wake)
 	}
 	if st.hub.streams[st.key] == st {
 		delete(st.hub.streams, st.key)
@@ -309,20 +400,49 @@ func (st *stream) end() {
 	st.cancel() // releases the provider's connection
 }
 
-// broadcast hands a chunk to every client. It reports whether anyone is
-// still watching.
+// broadcast hands a chunk to every client, once a client watching alone has
+// room for it. It reports whether anyone is still watching.
 func (st *stream) broadcast(chunk []byte) bool {
+	for {
+		wait, watched := st.tryBroadcast(chunk)
+		if wait <= 0 {
+			return watched
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-st.room:
+		case <-timer.C:
+		case <-st.ctx.Done(): // the last client left
+		}
+		timer.Stop()
+	}
+}
+
+// tryBroadcast is broadcast, or how long to wait at most before trying again
+// when the only client has no room.
+func (st *stream) tryBroadcast(chunk []byte) (wait time.Duration, watched bool) {
 	st.hub.mu.Lock()
 	defer st.hub.mu.Unlock()
 
+	alone := len(st.subs) == 1
 	for sub := range st.subs {
-		select {
-		case sub.ch <- chunk:
-		default:
-			st.remove(sub) // too far behind
+		if sub.full(chunk) {
+			patience := st.hub.Patience - time.Since(sub.since)
+			switch {
+			case patience <= 0:
+				st.remove(sub) // it takes nothing any more
+				continue
+			case alone:
+				return patience, true
+			case !st.ts:
+				st.remove(sub) // what comes now is of no use without the rest
+				continue
+			}
+			sub.queue, sub.queued = nil, 0
 		}
+		sub.push(chunk)
 	}
-	return !st.ended
+	return 0, !st.ended
 }
 
 // run reads the provider's stream and feeds the clients until none is left,
@@ -357,8 +477,12 @@ func (st *stream) run() {
 				partial = append(partial, chunk[whole:]...)
 				chunk = chunk[:whole]
 			}
-			if len(chunk) > 0 && !st.broadcast(chunk) {
-				return
+			if len(chunk) > 0 {
+				silent.Stop() // waiting for a client is not the provider's silence
+				if !st.broadcast(chunk) {
+					return
+				}
+				silent.Reset(st.hub.Stall)
 			}
 		}
 		if err == nil {

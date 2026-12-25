@@ -621,6 +621,12 @@ If the provider drops the stream, or leaves it silent for 20 seconds, the
 proxy opens it again while someone is watching, so the player does not have
 to reconnect. After a few attempts that fail, the stream ends.
 
+A player that has enough in its own buffer stops reading for a while. The
+proxy keeps up to 32 MB for it, then reads the provider at the player's pace.
+When others watch the same channel, it does not hold them back: once 32 MB
+behind, it skips to the live picture. A player that takes nothing at all for
+a minute after that is taken for gone, and its stream ends.
+
 Movies, series and catch-up are files: each player reads its own, from where
 it wants. `--no-stream-sharing` gives every player its own connection for live
 streams too.

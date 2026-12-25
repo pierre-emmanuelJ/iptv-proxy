@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -394,13 +395,15 @@ func TestALastingConnectionResetsTheAttempts(t *testing.T) {
 	}
 }
 
+// A client too far behind the others skips to what comes now, and stays.
 func TestSlowClientDoesNotHoldTheOthersBack(t *testing.T) {
 	h, p := hub(), &provider{}
-	h.Backlog = 4
+	h.Backlog = 4 * tsPacket
 	fast := join(t, h, p)
 	defer fast.Close()
 	read(t, fast, 3*tsPacket)
 	slow := join(t, h, p)
+	defer slow.Close()
 
 	c := p.conn(t, 0)
 	for i := 0; i < 20; i++ {
@@ -409,10 +412,141 @@ func TestSlowClientDoesNotHoldTheOthersBack(t *testing.T) {
 			t.Fatalf("fast client: packet %d is %d", i, got[1])
 		}
 	}
-	ended(t, slow) // dropped, after what it had time to get
+
+	var got []byte // the packets the slow client gets
+	for len(got) == 0 || got[len(got)-1] != 19 {
+		got = append(got, read(t, slow, tsPacket)[1])
+	}
+	if !slices.IsSorted(got) || len(got) > 6 {
+		t.Errorf("slow client: packets %v, want the first one at most, then the last ones", got)
+	}
+	write(t, c, packets(20, 1))
+	if next := read(t, slow, tsPacket); next[1] != 20 {
+		t.Errorf("slow client: packet %d, want 20", next[1])
+	}
+	if n := p.opened(); n != 1 {
+		t.Errorf("%d connections", n)
+	}
+}
+
+// A stream that is not MPEG-TS cannot be joined anywhere: a client too far
+// behind the others is dropped, after what it had time to get.
+func TestSlowClientOfAnotherFormatIsDropped(t *testing.T) {
+	h, p := hub(), &provider{}
+	h.Backlog = 4 * 200
+	subs := make(chan *Subscription, 1)
+	go func() {
+		sub, _, _ := h.Join("channel", p.open)
+		subs <- sub
+	}()
+	c := p.conn(t, 0)
+	write(t, c, make([]byte, 200))
+	fast := <-subs
+	defer fast.Close()
+	read(t, fast, 200)
+	slow, _, err := h.Join("channel", p.open)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range 20 {
+		write(t, c, make([]byte, 200))
+		read(t, fast, 200)
+	}
+	ended(t, slow)
 	slow.Close()
 	if c.ctx.Err() != nil {
 		t.Error("dropping the slow client closed the stream of the other")
+	}
+}
+
+// A client watching alone loses nothing when it stops reading for a while,
+// however much the provider sends: the provider waits. That is not taken for
+// the provider's silence.
+func TestClientAlonePauses(t *testing.T) {
+	h, p := hub(), &provider{}
+	h.Backlog = 4 * tsPacket
+	h.Stall = 50 * time.Millisecond
+	sub := join(t, h, p)
+	defer sub.Close()
+	read(t, sub, 3*tsPacket)
+
+	c := p.conn(t, 0)
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		for i := range 100 {
+			_, _ = c.w.Write(packets(byte(i), 1))
+		}
+	}()
+	select {
+	case <-sent:
+		t.Fatal("everything was read from the provider while the client reads nothing")
+	case <-time.After(200 * time.Millisecond):
+	}
+	for i := range 100 {
+		if got := read(t, sub, tsPacket); got[1] != byte(i) {
+			t.Fatalf("packet %d is %d", i, got[1])
+		}
+	}
+	if n := p.opened(); n != 1 {
+		t.Errorf("the pause made %d connections", n)
+	}
+}
+
+// Another client arriving is not held by the first one's pause.
+func TestClientArrivingDuringAPause(t *testing.T) {
+	h, p := hub(), &provider{}
+	h.Backlog = 4 * tsPacket
+	paused := join(t, h, p)
+	defer paused.Close()
+	read(t, paused, 3*tsPacket)
+
+	c := p.conn(t, 0)
+	go func() {
+		for i := range 50 {
+			_, _ = c.w.Write(packets(byte(i), 1))
+		}
+	}()
+	time.Sleep(50 * time.Millisecond) // the queue is full
+	second, _, err := h.Join("channel", p.open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	for last := byte(0); last != 49; {
+		last = read(t, second, tsPacket)[1]
+	}
+}
+
+// A client that takes nothing any more does not keep the provider's
+// connection.
+func TestClientThatIsGoneIsDropped(t *testing.T) {
+	h, p := hub(), &provider{}
+	h.Backlog = 4 * tsPacket
+	h.Patience = 100 * time.Millisecond
+	sub := join(t, h, p)
+	read(t, sub, 3*tsPacket)
+
+	// not while there was nothing to take
+	time.Sleep(150 * time.Millisecond)
+	c := p.conn(t, 0)
+	write(t, c, packets(1, 1))
+	write(t, c, packets(2, 1))
+	if c.ctx.Err() != nil {
+		t.Fatal("dropped for having waited for the provider")
+	}
+
+	go func() {
+		for range 20 {
+			_, _ = c.w.Write(packets(3, 1))
+		}
+	}()
+	c.closedByHub(t)
+	ended(t, sub)
+	sub.Close()
+	if h.Streams() != 0 {
+		t.Errorf("%d streams left in the hub", h.Streams())
 	}
 }
 
