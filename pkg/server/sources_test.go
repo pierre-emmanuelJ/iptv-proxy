@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pierre-emmanuelJ/iptv-proxy/pkg/config"
 	"github.com/pierre-emmanuelJ/iptv-proxy/pkg/xtream"
@@ -224,8 +225,8 @@ func TestSourceLimit(t *testing.T) {
 	c.apiClient = http.DefaultClient
 	src := &source{name: "a", account: xtream.Account{BaseURL: p.URL, User: xUser, Password: xPass}}
 	for range 3 {
-		if n := c.sourceLimit(t.Context(), src); n != 2 {
-			t.Errorf("limit %d, want the account's 2", n)
+		if n, known := c.sourceLimit(t.Context(), src); n != 2 || !known {
+			t.Errorf("limit %d (known: %v), want the account's 2", n, known)
 		}
 	}
 	if n := p.count("/player_api.php"); n != 1 {
@@ -450,6 +451,28 @@ func TestSourcesTuner(t *testing.T) {
 
 // A source's max-connections counts for the tuner too; a source whose
 // account does not answer counts as one.
+// An account that does not answer is asked again, but not at each stream.
+func TestSourceLimitAskedAgain(t *testing.T) {
+	p := newProvider(t)
+	c := &Config{ProxyConfig: &config.ProxyConfig{}}
+	c.apiClient = http.DefaultClient
+	src := &source{name: "a", account: xtream.Account{BaseURL: p.URL, User: xUser, Password: xPass}}
+	p.down.Store(true)
+	for range 3 {
+		if n, known := c.sourceLimit(t.Context(), src); n != 0 || known {
+			t.Errorf("provider down: limit %d (known: %v)", n, known)
+		}
+	}
+	if n := p.count("/player_api.php"); n != 1 {
+		t.Errorf("the account was asked %d times", n)
+	}
+	p.down.Store(false)
+	src.again = time.Now()
+	if n, known := c.sourceLimit(t.Context(), src); n != 2 || !known {
+		t.Errorf("provider back: limit %d (known: %v), want 2", n, known)
+	}
+}
+
 func TestSourcesTunerCount(t *testing.T) {
 	p, q := newProvider(t), newProvider(t)
 	tuner := tunerOf(t, p, func(c *config.ProxyConfig) {

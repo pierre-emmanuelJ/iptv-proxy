@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pierre-emmanuelJ/iptv-proxy/pkg/config"
 	"github.com/pierre-emmanuelJ/iptv-proxy/pkg/filter"
@@ -80,6 +81,35 @@ func TestTunerID(t *testing.T) {
 	if _, err := NewServer(&config.ProxyConfig{HostConfig: &config.HostConfiguration{}, HDHomeRunID: "nope"}); err == nil || !strings.Contains(err.Error(), "8 hexadecimal digits") {
 		t.Errorf("an invalid id: %v", err)
 	}
+}
+
+// What the account allows is announced as soon as it answers, even when it
+// did not the first time.
+func TestTunerCountOnceTheProviderAnswers(t *testing.T) {
+	logs := captureLogs(t)
+	retry := accountRetry
+	accountRetry = 50 * time.Millisecond
+	t.Cleanup(func() { accountRetry = retry })
+	p := newProvider(t)
+	tuner := tunerOf(t, p, func(c *config.ProxyConfig) { c.XtreamUser, c.XtreamPassword = x2User, x2Pass }) // allows one
+
+	p.down.Store(true)
+	for range 2 {
+		if _, body := get(t, tuner+"/discover.json"); !strings.Contains(body, `"TunerCount":2`) {
+			t.Errorf("provider down: %s", body)
+		}
+	}
+	if !strings.Contains(logs.String(), "announcing 2 until it does") {
+		t.Errorf("logs:\n%s", logs.String())
+	}
+	p.down.Store(false)
+	time.Sleep(2 * accountRetry)
+	for range 2 {
+		if _, body := get(t, tuner+"/discover.json"); !strings.Contains(body, `"TunerCount":1`) {
+			t.Errorf("provider back: %s", body)
+		}
+	}
+	noProviderCredentials(t, "logs", logs.String())
 }
 
 func TestTunerDiscovery(t *testing.T) {

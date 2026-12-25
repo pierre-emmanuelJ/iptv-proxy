@@ -62,7 +62,8 @@ type source struct {
 	mu     sync.Mutex
 	limit  int // 0: no limit
 	asked  bool
-	opened int // streams open at the provider
+	again  time.Time // when to ask again, after a failure
+	opened int       // streams open at the provider
 }
 
 // catalogue is one of the Xtream catalogues: its categories and its list.
@@ -585,35 +586,42 @@ func (c *Config) sourceFull(ctx context.Context, src *source) bool {
 	if src == nil {
 		return false
 	}
-	limit := c.sourceLimit(ctx, src)
+	limit, _ := c.sourceLimit(ctx, src)
 	src.mu.Lock()
 	defer src.mu.Unlock()
 	return limit > 0 && src.opened >= limit
 }
 
+// accountRetry is how long to wait before asking an account again how many
+// streams it allows, when it did not answer.
+var accountRetry = 10 * time.Second
+
 // sourceLimit is how many streams of a source the proxy opens at once: its
-// max-connections, else what its account allows; 0 for no limit known.
-func (c *Config) sourceLimit(ctx context.Context, src *source) int {
+// max-connections, else what its account allows; 0 for no limit known. It
+// also tells whether that is settled: an account that did not answer is
+// asked again later.
+func (c *Config) sourceLimit(ctx context.Context, src *source) (int, bool) {
 	src.mu.Lock()
 	defer src.mu.Unlock()
-	if !src.asked {
-		src.asked = true
-		src.limit = src.max
-		if src.limit == 0 {
-			src.limit = c.accountLimit(ctx, src.account)
+	if src.max > 0 {
+		return src.max, true
+	}
+	if !src.asked && !time.Now().Before(src.again) {
+		if src.limit, src.asked = c.accountLimit(ctx, src.account); !src.asked {
+			src.again = time.Now().Add(accountRetry)
 		}
 	}
-	return src.limit
+	return src.limit, src.asked
 }
 
 // accountLimit asks the provider how many streams at once an account allows;
-// 0 when it does not say.
-func (c *Config) accountLimit(ctx context.Context, account xtream.Account) int {
+// 0 when it does not say. It also tells whether the provider answered.
+func (c *Config) accountLimit(ctx context.Context, account xtream.Account) (int, bool) {
 	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 	resp, err := c.upstreamDo(ctx, c.apiClient, account.APIURL("player_api.php", nil), http.Header{"User-Agent": {c.upstreamUserAgent("")}})
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	defer resp.Body.Close() // nolint: errcheck
 	var login struct {
@@ -621,11 +629,11 @@ func (c *Config) accountLimit(ctx context.Context, account xtream.Account) int {
 			MaxConnections any `json:"max_connections"`
 		} `json:"user_info"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, maxLoginBytes)).Decode(&login) != nil {
-		return 0
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, maxLoginBytes)).Decode(&login) != nil {
+		return 0, false
 	}
 	n, _ := strconv.Atoi(xtream.Text(login.UserInfo.MaxConnections))
-	return n
+	return n, true
 }
 
 // hold counts a stream open at the source until its body is closed.
