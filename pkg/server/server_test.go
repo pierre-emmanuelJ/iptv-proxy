@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"html"
@@ -430,6 +432,16 @@ func newProvider(t *testing.T) *provider {
 		case <-time.After(400 * time.Millisecond):
 		case <-r.Context().Done():
 		}
+	})
+	mux.HandleFunc("/live/xuser/xpass/burst.ts", func(w http.ResponseWriter, r *http.Request) {
+		p.hit(r)
+		for i := range burstPackets {
+			if _, err := w.Write(burstPacket(i)); err != nil {
+				return
+			}
+		}
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
 	})
 	mux.HandleFunc("/live/xuser/xpass/missing.ts", func(w http.ResponseWriter, r *http.Request) {
 		p.hit(r)
@@ -1276,6 +1288,47 @@ func TestLiveStreamIsSharedBetweenItsClients(t *testing.T) {
 	defer leave()
 	if n := p.count(stream); n != 2 {
 		t.Errorf("connections = %d, want a new one for a new viewing", n)
+	}
+}
+
+// burstPackets make 48 MB, sent as fast as they are read: some providers
+// begin a stream so.
+const burstPackets = 48 << 20 / 188
+
+func burstPacket(i int) []byte {
+	packet := make([]byte, 188)
+	packet[0] = 0x47
+	binary.BigEndian.PutUint32(packet[4:], uint32(i))
+	return packet
+}
+
+// A player that stops reading for a moment is not disconnected, and gets
+// everything.
+func TestPlayerThatPauses(t *testing.T) {
+	p := newProvider(t)
+	base := proxy(t, p, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/live/me/secret/burst.ts", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close() // nolint: errcheck
+	time.Sleep(500 * time.Millisecond)
+
+	packet := make([]byte, 188)
+	for i := range burstPackets {
+		if _, err := io.ReadFull(resp.Body, packet); err != nil {
+			t.Fatalf("disconnected after %d MB: %v", i*188>>20, err)
+		}
+		if !bytes.Equal(packet, burstPacket(i)) {
+			t.Fatalf("packet %d is not what the provider sent", i)
+		}
+	}
+	if n := p.count("/live/xuser/xpass/burst.ts"); n != 1 {
+		t.Errorf("%d connections to the provider", n)
 	}
 }
 
