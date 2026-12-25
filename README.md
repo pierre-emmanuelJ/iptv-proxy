@@ -199,6 +199,7 @@ wins over the variable, and the variable over the file.
 | `--proxy-logos` | `PROXY_LOGOS` | `false` | Serve the logos and covers of playlists, of the Xtream API and of the guides through the proxy too, so that players reach no other host. |
 | `--hdhomerun-port` | `HDHOMERUN_PORT` | | Port of an HDHomeRun tuner for Plex, Emby, Jellyfin or Channels DVR. Local network only. See [Plex and other media servers](#plex-and-other-media-servers). |
 | `--hdhomerun-group-regex`, `--hdhomerun-channel-regex`, `--hdhomerun-group-exclude-regex`, `--hdhomerun-channel-exclude-regex` | `HDHOMERUN_GROUP_REGEX`... | | Filters of the tuner alone, applied after the proxy's: the media server gets fewer channels than your players. |
+| `--hdhomerun-id` | `HDHOMERUN_ID` | derived from the provider's settings | Id of the tuner, 8 hexadecimal digits. Keep the previous one when you change provider: see [Plex and other media servers](#plex-and-other-media-servers). |
 | `--hdhomerun-tuners` | `HDHOMERUN_TUNERS` | the account's connections (the sources' together), else `2` | Number of tuners announced: how many channels a media server plays at once. |
 | `--ffmpeg` | `FFMPEG` | `ffmpeg` | ffmpeg the HDHomeRun tuner turns HLS channels into MPEG-TS with, when it is found (the `-ffmpeg` images have it). `none` goes without. |
 | `--group-regex` | `GROUP_REGEX` | | Keep only the live channels whose group matches this regular expression. See [Filtering channels](#filtering-channels). |
@@ -541,6 +542,12 @@ instead: the tuner's port then needs no publishing at all.
   writes it as MPEG-TS, without encoding it again; viewers of a channel
   share one ffmpeg. Without ffmpeg, such a channel is passed on as a
   playlist, which media servers do not play.
+- **Changing provider or account changes the tuner's id**, and Plex does not
+  take it well: it plays a channel, then waits for a free tuner at each
+  change of channel, and fails. Before the change, note the `DeviceID` of
+  `http://192.168.1.10:5004/discover.json` and set `--hdhomerun-id`
+  (`HDHOMERUN_ID`) to it. After it, use the id Plex knows: the last part of
+  the tuner's `uuid` in Plex's `/media/grabbers/devices`. Then restart Plex.
 - Plex finds a tuner by its address, entered by hand: automatic discovery on
   the network is not supported.
 

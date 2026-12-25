@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"html"
 	"io"
 	"net"
@@ -97,10 +98,24 @@ func tunerBase(ctx *gin.Context) string {
 	return "http://" + ctx.Request.Host
 }
 
-// deviceID is the tuner's id: the same settings give the same id.
+// deviceID is the tuner's id: --hdhomerun-id, else the same settings give the
+// same id. It must not change under a media server: Plex takes a tuner under
+// the id it knows and gives it back under the one announced, which leaves the
+// first one busy for good.
 func (c *Config) deviceID() string {
+	if c.HDHomeRunID != "" {
+		return strings.ToUpper(c.HDHomeRunID)
+	}
 	sum := sha256.Sum256([]byte("iptv-proxy tuner\x00" + c.XtreamBaseURL + "\x00" + c.XtreamUser.String() + "\x00" + c.remoteAddress()))
 	return strings.ToUpper(hex.EncodeToString(sum[:4]))
+}
+
+// checkDeviceID tells what is wrong with --hdhomerun-id.
+func checkDeviceID(id string) error {
+	if _, err := hex.DecodeString(id); err != nil || len(id) != 0 && len(id) != 8 {
+		return fmt.Errorf("the HDHomeRun tuner's id must be 8 hexadecimal digits, not %q", id)
+	}
+	return nil
 }
 
 func (c *Config) remoteAddress() string {

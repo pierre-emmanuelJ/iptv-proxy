@@ -61,6 +61,27 @@ func noCredentials(t *testing.T, what, body string) {
 	}
 }
 
+// The id Plex knows is kept when the provider changes.
+func TestTunerID(t *testing.T) {
+	p := newProvider(t)
+	tuner := tunerOf(t, p, func(c *config.ProxyConfig) { c.HDHomeRunID = "734b4e0c" })
+	if _, body := get(t, tuner+"/discover.json"); !strings.Contains(body, `"DeviceID":"734B4E0C"`) {
+		t.Errorf("discover.json: %s", body)
+	}
+	if _, body := get(t, tuner+"/device.xml"); !strings.Contains(body, "<serialNumber>734B4E0C</serialNumber>") || !strings.Contains(body, "<UDN>uuid:iptv-proxy-734B4E0C</UDN>") {
+		t.Errorf("device.xml: %s", body)
+	}
+
+	for id, valid := range map[string]bool{"": true, "734B4E0C": true, "734B4E0": false, "734B4E0C00": false, "734B4E0G": false} {
+		if err := checkDeviceID(id); (err == nil) != valid {
+			t.Errorf("%q: %v", id, err)
+		}
+	}
+	if _, err := NewServer(&config.ProxyConfig{HostConfig: &config.HostConfiguration{}, HDHomeRunID: "nope"}); err == nil || !strings.Contains(err.Error(), "8 hexadecimal digits") {
+		t.Errorf("an invalid id: %v", err)
+	}
+}
+
 func TestTunerDiscovery(t *testing.T) {
 	p := newProvider(t)
 	tuner := tunerOf(t, p, nil)
