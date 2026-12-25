@@ -76,6 +76,8 @@ type provider struct {
 	// ownGuide, when set, is the guide instead of providerGuide;
 	// moreStreams are entries added to the live streams, each after a comma.
 	ownGuide, moreStreams string
+	// guideHeld, when set, is waited for before the guide is sent.
+	guideHeld func()
 	// table answers get_simple_data_table for a stream, with a status.
 	table func(stream string) (int, string)
 	// hlsDir is served at /hlsfiles/, and live channel 1 as HLS
@@ -343,6 +345,9 @@ func newProvider(t *testing.T) *provider {
 	})
 
 	mux.HandleFunc("/xmltv.php", func(w http.ResponseWriter, r *http.Request) {
+		if p.guideHeld != nil {
+			p.guideHeld()
+		}
 		if !authorized(w, r) {
 			return
 		}

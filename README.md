@@ -513,7 +513,9 @@ instead: the tuner's port then needs no publishing at all.
   account, a channel with less than a day of programmes ahead gets the
   following ones from there: a few requests at a time, for up to 500
   channels, whose answers are kept for 45 minutes. Nothing is asked when the
-  guide is complete.
+  guide is complete. Plex gives up on a guide that takes more than two
+  minutes: when the provider is slow, the channels there is no time to ask
+  about get its last answers.
 - **Channel logos in Plex.** Plex's apps are served over HTTPS and refuse a
   logo at a plain `http://` address; many providers have only those. When
   the proxy's own address is HTTPS (`--https`, see

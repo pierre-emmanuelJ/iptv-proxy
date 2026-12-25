@@ -336,7 +336,7 @@ func (c *Config) tunerCandidates(ctx *gin.Context, ch tunerChannel) []candidate 
 // tunerGuide serves the guide with each channel under its tuner number, as
 // media servers match them. A channel whose guide id the guide writes in
 // another case gets its programmes all the same, and one the guide says
-// little about gets them from the provider's API (see fillGuide).
+// little about gets them from the provider's API (see guideFiller).
 func (c *Config) tunerGuide(ctx *gin.Context) {
 	address := ""
 	if c.servesM3U() {
@@ -354,6 +354,7 @@ func (c *Config) tunerGuide(ctx *gin.Context) {
 	anyCase := map[string][]tunerChannel{}
 	listed := map[string]bool{} // the numbers the guide has a channel for
 	ends := map[string]time.Time{}
+	filler := c.newGuideFiller(ctx)
 	gaps := &guideGaps{
 		options: []xmltv.Option{
 			xmltv.Spares(func(channel string) []string {
@@ -376,7 +377,7 @@ func (c *Config) tunerGuide(ctx *gin.Context) {
 			if c.servesM3U() {
 				return nil // no API to ask
 			}
-			return c.fillGuide(ctx, w, channels, listed, ends)
+			return filler.fill(w, channels, listed, ends)
 		},
 	}
 	c.guide(ctx, address, "tuner guide", func() (channelMap, error) {
@@ -390,6 +391,9 @@ func (c *Config) tunerGuide(ctx *gin.Context) {
 				id := strings.ToLower(ch.GuideID)
 				anyCase[id] = append(anyCase[id], ch)
 			}
+		}
+		if !c.servesM3U() {
+			filler.askAhead(channels)
 		}
 		return func(channel string) []string {
 			for _, number := range numbers[channel] {

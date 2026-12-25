@@ -71,6 +71,14 @@ var (
 	channelGuideFresh = 45 * time.Minute
 	// channelGuideTimeout is how long an answer may take.
 	channelGuideTimeout = 20 * time.Second
+	// channelGuideBudget is how long after the tuner's guide is asked for
+	// the API may still be asked: Plex gives up on a guide that is not
+	// complete after two minutes, and keeps its old one. Later, the last
+	// answers do.
+	channelGuideBudget = 90 * time.Second
+	// channelGuideLeast is how long the API may be asked in any case once
+	// the provider's guide is read, however long that took.
+	channelGuideLeast = 20 * time.Second
 )
 
 // programme is a programme of a channel, as the API tells it.
@@ -83,6 +91,8 @@ type programme struct {
 type channelGuides struct {
 	mu       sync.Mutex
 	byNumber map[string]channelGuide
+	// lacking are the channels the last guide lacked programmes for.
+	lacking map[string]bool
 }
 
 type channelGuide struct {
@@ -112,64 +122,146 @@ func (g *channelGuides) put(number string, programmes []programme) {
 	g.byNumber[number] = channelGuide{programmes: programmes, at: time.Now()}
 }
 
-// fillGuide writes the programmes the guide lacks for the tuner's channels:
-// those that follow its own, which end at ends, for the channels it has less
-// than guideAhead of. A channel that is not listed in the guide yet is added
-// to it. The provider failing to give them is no error: the
-// guide goes without.
-func (c *Config) fillGuide(ctx *gin.Context, w io.Writer, channels []tunerChannel, listed map[string]bool, ends map[string]time.Time) error {
+func (g *channelGuides) setLacking(channels []tunerChannel) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.lacking = make(map[string]bool, len(channels))
+	for _, ch := range channels {
+		g.lacking[ch.Number] = true
+	}
+}
+
+// among are those of channels that the last guide lacked programmes for.
+func (g *channelGuides) among(channels []tunerChannel) []tunerChannel {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var found []tunerChannel
+	for _, ch := range channels {
+		if g.lacking[ch.Number] {
+			found = append(found, ch)
+		}
+	}
+	return found
+}
+
+// guideFiller completes one guide from the provider's API.
+type guideFiller struct {
+	c       *Config
+	ctx     context.Context
+	header  http.Header
+	started time.Time
+	// early is closed once the channels asked ahead have their answers.
+	early chan struct{}
+
+	mu       sync.Mutex
+	failures int
+	last     error
+	late     int // channels there was no time to ask for
+}
+
+func (c *Config) newGuideFiller(ctx *gin.Context) *guideFiller {
+	f := &guideFiller{c: c, ctx: ctx.Request.Context(), header: c.upstreamHeader(ctx, false), started: time.Now(), early: make(chan struct{})}
+	close(f.early) // nothing asked ahead
+	return f
+}
+
+// askAhead asks for the channels the last guide lacked programmes for, which
+// this one most likely lacks too, while the provider's guide is being read:
+// that alone can take half a minute.
+func (f *guideFiller) askAhead(channels []tunerChannel) {
+	channels = f.c.channelGuides.among(channels)
+	if len(channels) == 0 {
+		return
+	}
+	f.early = make(chan struct{})
+	go func() {
+		defer close(f.early)
+		f.ask(channels, f.started.Add(channelGuideBudget), func(int, []programme) {})
+	}()
+}
+
+// ask gives the programmes of each channel, a few channels at a time, and
+// returns once all are given. After the deadline, or too many failures, they
+// are the last known ones.
+func (f *guideFiller) ask(channels []tunerChannel, deadline time.Time, give func(i int, programmes []programme)) {
+	asking, stop := context.WithDeadline(f.ctx, deadline)
+	defer stop()
+	next := make(chan int, len(channels))
+	for i := range channels {
+		next <- i
+	}
+	close(next)
+	var workers sync.WaitGroup
+	for range channelGuideWorkers {
+		workers.Go(func() {
+			for i := range next {
+				f.mu.Lock()
+				ask := f.failures < maxChannelGuideFailures
+				f.mu.Unlock()
+				programmes, err := f.c.channelProgrammes(asking, f.header, channels[i].Number, ask)
+				if err != nil {
+					f.mu.Lock()
+					if asking.Err() != nil {
+						f.late++ // not the provider's failure
+					} else {
+						f.failures++
+						f.last = err
+					}
+					f.mu.Unlock()
+				}
+				give(i, programmes)
+			}
+		})
+	}
+	workers.Wait()
+}
+
+// fill writes the programmes the guide lacks for the tuner's channels: those
+// that follow its own, which end at ends, for the channels it has less than
+// guideAhead of. A channel that is not listed in the guide yet is added to
+// it. The provider failing to give them is no error: the guide goes without.
+func (f *guideFiller) fill(w io.Writer, channels []tunerChannel, listed map[string]bool, ends map[string]time.Time) error {
 	now := time.Now()
+	<-f.early // it has a deadline
 	var short []tunerChannel
 	for _, ch := range channels {
 		if ch.GuideID != "" && ends[ch.Number].Before(now.Add(guideAhead)) {
 			short = append(short, ch)
 		}
 	}
-	if len(short) == 0 {
-		return nil
-	}
 	if len(short) > maxChannelGuides {
 		log.Printf("[iptv-proxy] tuner guide: %d channels lack programmes, completing the first %d", len(short), maxChannelGuides)
 		short = short[:maxChannelGuides]
 	}
+	f.c.channelGuides.setLacking(short)
+	if len(short) == 0 {
+		return nil
+	}
+
+	deadline := f.started.Add(channelGuideBudget)
+	if least := now.Add(channelGuideLeast); least.After(deadline) {
+		deadline = least
+	}
+	f.mu.Lock()
+	f.late = 0 // those asked ahead are asked again below
+	f.mu.Unlock()
 
 	// Asked a few at a time, written in the order of the list.
-	asking, stop := context.WithCancel(ctx.Request.Context())
-	header := c.upstreamHeader(ctx, false)
 	answers := make([]chan []programme, len(short))
 	for i := range answers {
 		answers[i] = make(chan []programme, 1)
 	}
-	next := make(chan int, len(short))
-	for i := range short {
-		next <- i
-	}
-	close(next)
-	var failures struct {
-		sync.Mutex
-		n    int
-		last error
-	}
-	var workers sync.WaitGroup
-	for range channelGuideWorkers {
-		workers.Go(func() {
-			for i := range next {
-				failures.Lock()
-				give := failures.n < maxChannelGuideFailures
-				failures.Unlock()
-				programmes, err := c.channelProgrammes(asking, header, short[i].Number, give)
-				if err != nil {
-					failures.Lock()
-					failures.n++
-					failures.last = err
-					failures.Unlock()
-				}
-				answers[i] <- programmes
-			}
-		})
-	}
-	defer workers.Wait()
-	defer stop()
+	asked := make(chan struct{})
+	ctx, stop := context.WithCancel(f.ctx)
+	f.ctx = ctx
+	go func() {
+		defer close(asked)
+		f.ask(short, deadline, func(i int, programmes []programme) { answers[i] <- programmes })
+	}()
+	defer func() {
+		stop()
+		<-asked
+	}()
 
 	completed := 0
 	for i, ch := range short {
@@ -193,11 +285,14 @@ func (c *Config) fillGuide(ctx *gin.Context, w io.Writer, channels []tunerChanne
 		}
 	}
 
-	failures.Lock()
-	defer failures.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	log.Printf("[iptv-proxy] tuner guide: %d channels had less than a day of programmes, %d completed from the provider's API", len(short), completed)
-	if failures.n > 0 {
-		log.Printf("[iptv-proxy] tuner guide: the provider's API failed %d times, last with: %v", failures.n, failures.last)
+	if f.late > 0 {
+		log.Printf("[iptv-proxy] tuner guide: no time left to ask the provider's API about %d channels, which got its last answers, if any", f.late)
+	}
+	if f.failures > 0 {
+		log.Printf("[iptv-proxy] tuner guide: the provider's API failed %d times, last with: %v", f.failures, f.last)
 	}
 	return nil
 }
@@ -209,6 +304,9 @@ func (c *Config) channelProgrammes(ctx context.Context, header http.Header, numb
 	kept, ok := c.channelGuides.get(number)
 	if !ask || ok && time.Since(kept.at) < channelGuideFresh {
 		return kept.programmes, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return kept.programmes, err // out of time
 	}
 	programmes, err := c.askProgrammes(ctx, header, number)
 	if err != nil {
