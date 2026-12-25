@@ -512,7 +512,7 @@ instead: the tuner's port then needs no publishing at all.
   "Unknown Airing"), when their API has several days for each. With an Xtream
   account, a channel with less than a day of programmes ahead gets the
   following ones from there: a few requests at a time, for up to 500
-  channels, whose answers are kept for four hours. Nothing is asked when the
+  channels, whose answers are kept for 45 minutes. Nothing is asked when the
   guide is complete.
 - **Channel logos in Plex.** Plex's apps are served over HTTPS and refuse a
   logo at a plain `http://` address; many providers have only those. When

@@ -64,8 +64,11 @@ const (
 )
 
 var (
-	// channelGuideFresh is how long an answer is used without asking again.
-	channelGuideFresh = 4 * time.Hour
+	// channelGuideFresh is how long an answer is used without asking again:
+	// longer than a media server takes to read the guide (Plex reads it
+	// several times in a row), shorter than the time between two of its
+	// refreshes, which are to bring the provider's latest changes.
+	channelGuideFresh = 45 * time.Minute
 	// channelGuideTimeout is how long an answer may take.
 	channelGuideTimeout = 20 * time.Second
 )
