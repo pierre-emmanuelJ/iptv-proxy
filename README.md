@@ -542,6 +542,11 @@ instead: the tuner's port then needs no publishing at all.
   writes it as MPEG-TS, without encoding it again; viewers of a channel
   share one ffmpeg. Without ffmpeg, such a channel is passed on as a
   playlist, which media servers do not play.
+- Plex begins playing three seconds before the end of what it recorded, and
+  gives up ("Recording failed. Please check your tuner or antenna") when the
+  channel's next full picture is too far: some channels send one every ten
+  seconds only. For the first 30 seconds of a stream, the tuner therefore
+  sends it in steps that end just after a full picture.
 - **Changing provider or account changes the tuner's id**, and Plex does not
   take it well: it plays a channel, then waits for a free tuner at each
   change of channel, and fails. Before the change, note the `DeviceID` of
