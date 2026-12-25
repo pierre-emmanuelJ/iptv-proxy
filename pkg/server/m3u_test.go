@@ -9,6 +9,7 @@ import (
 
 	"github.com/pierre-emmanuelJ/iptv-proxy/pkg/config"
 	"github.com/pierre-emmanuelJ/iptv-proxy/pkg/filter"
+	"github.com/pierre-emmanuelJ/iptv-proxy/pkg/m3u"
 )
 
 // fromFile serves the playlist of a local file, which the test rewrites.
@@ -202,5 +203,95 @@ func TestTrackAddressesSurviveARestart(t *testing.T) {
 	}
 	if prefix(c) == prefix(a) || len(prefix(a)) != 8 {
 		t.Errorf("prefixes %q and %q: want two different ones", prefix(a), prefix(c))
+	}
+}
+
+// A track keeps its address when the provider renews what authorizes it, and
+// is played with the new authorization.
+func TestM3UTrackWithRenewedAuthorization(t *testing.T) {
+	p := newProvider(t)
+	list := func(token string) string {
+		return "#EXTM3U\n#EXTINF:-1,A\n" + p.URL + "/stream/a.ts?Policy=" + token + "&quality=hd&Key-Pair-Id=KEY&Signature=" + token + "\n"
+	}
+	base, write := fromFile(t, p, list("OLD"))
+	_, before := get(t, base+"/iptv.m3u?"+creds)
+	address := trackPath(p.URL + "/stream/a.ts?quality=hd")
+	if !strings.Contains(before, address+"\n") {
+		t.Fatalf("want %s in:\n%s", address, before)
+	}
+
+	write(list("NEW"))
+	if _, after := get(t, base+"/iptv.m3u?"+creds); after != before {
+		t.Errorf("the playlist changed with the authorization:\n%s\nbefore:\n%s", after, before)
+	}
+	if resp, track := get(t, base+address); resp.StatusCode != http.StatusOK || track != "track-a" {
+		t.Errorf("track: status %d, body %q", resp.StatusCode, track)
+	}
+	if q := p.query("/stream/a.ts"); q != "Policy=NEW&quality=hd&Key-Pair-Id=KEY&Signature=NEW" {
+		t.Errorf("the provider was asked with %q", q)
+	}
+}
+
+// Tracks that only differ by their authorization are still told apart.
+func TestM3UTracksThatOnlyDifferByAuthorization(t *testing.T) {
+	p := newProvider(t)
+	one, two, plain := p.URL+"/stream/a.ts?token=1", p.URL+"/stream/a.ts?token=2", p.URL+"/stream/a.ts"
+	base, _ := fromFile(t, p, "#EXTM3U\n#EXTINF:-1,One\n"+one+"\n#EXTINF:-1,Two\n"+two+"\n#EXTINF:-1,Plain\n"+plain+"\n")
+	_, body := get(t, base+"/iptv.m3u?"+creds)
+	for address, query := range map[string]string{one: "token=1", two: "token=2", plain: ""} {
+		track := "/tracks/me/secret/" + fullTrackKey(address) + "/a.ts"
+		if strings.Count(body, track+"\n") != 1 {
+			t.Errorf("want %s once in:\n%s", track, body)
+		}
+		if resp, _ := get(t, base+track); resp.StatusCode != http.StatusOK || p.query("/stream/a.ts") != query {
+			t.Errorf("%s: status %d, asked with %q", address, resp.StatusCode, p.query("/stream/a.ts"))
+		}
+	}
+}
+
+// The same track twice is no ambiguity.
+func TestAmbiguousKeys(t *testing.T) {
+	tracks := func(addresses ...string) (tracks []m3u.Track) {
+		for _, address := range addresses {
+			tracks = append(tracks, m3u.Track{URI: address})
+		}
+		return tracks
+	}
+	if got := ambiguousKeys(tracks("http://p/1.ts?token=a", "http://p/1.ts?token=a", "http://p/2.ts?token=a")); len(got) != 0 {
+		t.Errorf("ambiguous: %v", got)
+	}
+	if got := ambiguousKeys(tracks("http://p/1.ts?token=a", "http://p/1.ts?token=b", "http://p/2.ts?token=a")); len(got) != 1 || !got[trackKey("http://p/1.ts")] {
+		t.Errorf("ambiguous: %v", got)
+	}
+}
+
+// The addresses given before authorizations were left out still play.
+func TestM3UTrackAddressOfEarlierVersions(t *testing.T) {
+	p := newProvider(t)
+	base := m3uProxy(t, p, nil)
+	earlier := "/tracks/me/secret/" + fullTrackKey(p.URL+"/stream/a.ts?token=1") + "/a.ts"
+	if _, body := get(t, base+"/iptv.m3u?"+creds); strings.Contains(body, earlier) {
+		t.Fatalf("still given:\n%s", body)
+	}
+	if resp, track := get(t, base+earlier); resp.StatusCode != http.StatusOK || track != "track-a" {
+		t.Errorf("status %d, body %q", resp.StatusCode, track)
+	}
+}
+
+func TestWithoutAuthorization(t *testing.T) {
+	for address, want := range map[string]string{
+		"http://p/1.ts":                              "http://p/1.ts",
+		"http://p/1.ts?":                             "http://p/1.ts?",
+		"http://p/1.ts?id=2&b=%2F&a":                 "http://p/1.ts?id=2&b=%2F&a",
+		"http://p/1.ts?token=x":                      "http://p/1.ts",
+		"http://p/1.ts?id=2&TOKEN=x&z=1#frag":        "http://p/1.ts?id=2&z=1#frag",
+		"http://p/1.ts?expires=1&X-Amz-Date=2&id=3":  "http://p/1.ts?id=3",
+		"http://p/1.ts?hdnts=exp=1~acl=/*~hmac=2":    "http://p/1.ts",
+		"http://p/1.ts?mytoken=1&tokens=2&policy_=3": "http://p/1.ts?mytoken=1&tokens=2&policy_=3",
+		"http://p/token=x/1.ts?id=1":                 "http://p/token=x/1.ts?id=1",
+	} {
+		if got := withoutAuthorization(address); got != want {
+			t.Errorf("%s: %s, want %s", address, got, want)
+		}
 	}
 }
