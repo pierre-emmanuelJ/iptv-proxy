@@ -1,0 +1,333 @@
+/*
+ * Iptv-Proxy is a project to proxyfie an m3u file and to proxyfie an Xtream iptv service (client API).
+ * Copyright (C) 2020  Pierre-Emmanuel Jacquier
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/pierre-emmanuelJ/iptv-proxy/pkg/xtream"
+)
+
+// Providers give their guide twice: whole (xmltv.php), and channel by
+// channel in their API (get_simple_data_table), which players ask for the
+// channel on screen. At some, the whole guide stops at the end of the day or
+// has nothing for most channels, when the API has a week for them. A media
+// server only reads the whole guide: the tuner completes it from the API.
+
+const (
+	// guideAhead is how far a channel's programmes go in a guide that is
+	// not completed.
+	guideAhead = 24 * time.Hour
+	// maxChannelGuides bounds the channels asked for one guide: a media
+	// server is not made for more, and each is a request to the provider.
+	maxChannelGuides = 500
+	// channelGuideWorkers is how many are asked at once.
+	channelGuideWorkers = 4
+	// maxChannelGuideFailures is how many failures it takes to stop asking.
+	maxChannelGuideFailures = 5
+	// maxChannelGuideBytes bounds one answer.
+	maxChannelGuideBytes = 16 << 20
+)
+
+var (
+	// channelGuideFresh is how long an answer is used without asking again.
+	channelGuideFresh = 4 * time.Hour
+	// channelGuideTimeout is how long an answer may take.
+	channelGuideTimeout = 20 * time.Second
+)
+
+// programme is a programme of a channel, as the API tells it.
+type programme struct {
+	start, stop              time.Time
+	title, description, lang string
+}
+
+// channelGuides are the programmes the API gave, by tuner number.
+type channelGuides struct {
+	mu       sync.Mutex
+	byNumber map[string]channelGuide
+}
+
+type channelGuide struct {
+	programmes []programme
+	at         time.Time
+}
+
+func (g *channelGuides) get(number string) (channelGuide, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	kept, ok := g.byNumber[number]
+	return kept, ok
+}
+
+// put keeps an answer, and forgets those too old to be of use.
+func (g *channelGuides) put(number string, programmes []programme) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.byNumber == nil {
+		g.byNumber = map[string]channelGuide{}
+	}
+	for k, kept := range g.byNumber {
+		if time.Since(kept.at) > 24*time.Hour {
+			delete(g.byNumber, k)
+		}
+	}
+	g.byNumber[number] = channelGuide{programmes: programmes, at: time.Now()}
+}
+
+// fillGuide writes the programmes the guide lacks for the tuner's channels:
+// those that follow its own, which end at ends, for the channels it has less
+// than guideAhead of. A channel that is not listed in the guide yet is added
+// to it. The provider failing to give them is no error: the
+// guide goes without.
+func (c *Config) fillGuide(ctx *gin.Context, w io.Writer, channels []tunerChannel, listed map[string]bool, ends map[string]time.Time) error {
+	now := time.Now()
+	var short []tunerChannel
+	for _, ch := range channels {
+		if ch.GuideID != "" && ends[ch.Number].Before(now.Add(guideAhead)) {
+			short = append(short, ch)
+		}
+	}
+	if len(short) == 0 {
+		return nil
+	}
+	if len(short) > maxChannelGuides {
+		log.Printf("[iptv-proxy] tuner guide: %d channels lack programmes, completing the first %d", len(short), maxChannelGuides)
+		short = short[:maxChannelGuides]
+	}
+
+	// Asked a few at a time, written in the order of the list.
+	asking, stop := context.WithCancel(ctx.Request.Context())
+	header := c.upstreamHeader(ctx, false)
+	answers := make([]chan []programme, len(short))
+	for i := range answers {
+		answers[i] = make(chan []programme, 1)
+	}
+	next := make(chan int, len(short))
+	for i := range short {
+		next <- i
+	}
+	close(next)
+	var failures struct {
+		sync.Mutex
+		n    int
+		last error
+	}
+	var workers sync.WaitGroup
+	for range channelGuideWorkers {
+		workers.Go(func() {
+			for i := range next {
+				failures.Lock()
+				give := failures.n < maxChannelGuideFailures
+				failures.Unlock()
+				programmes, err := c.channelProgrammes(asking, header, short[i].Number, give)
+				if err != nil {
+					failures.Lock()
+					failures.n++
+					failures.last = err
+					failures.Unlock()
+				}
+				answers[i] <- programmes
+			}
+		})
+	}
+	defer workers.Wait()
+	defer stop()
+
+	completed := 0
+	for i, ch := range short {
+		var out bytes.Buffer
+		for _, p := range <-answers[i] {
+			if p.stop.After(now) && !p.start.Before(ends[ch.Number]) {
+				writeProgramme(&out, ch.Number, p)
+			}
+		}
+		if out.Len() == 0 {
+			continue
+		}
+		completed++
+		if !listed[ch.Number] {
+			if err := writeChannel(w, ch); err != nil {
+				return err
+			}
+		}
+		if _, err := w.Write(out.Bytes()); err != nil {
+			return err // the client left
+		}
+	}
+
+	failures.Lock()
+	defer failures.Unlock()
+	log.Printf("[iptv-proxy] tuner guide: %d channels had less than a day of programmes, %d completed from the provider's API", len(short), completed)
+	if failures.n > 0 {
+		log.Printf("[iptv-proxy] tuner guide: the provider's API failed %d times, last with: %v", failures.n, failures.last)
+	}
+	return nil
+}
+
+// channelProgrammes are a channel's programmes according to the provider's
+// API, the last ones it gave when they are recent, when it fails, or when it
+// is not to be asked.
+func (c *Config) channelProgrammes(ctx context.Context, header http.Header, number string, ask bool) ([]programme, error) {
+	kept, ok := c.channelGuides.get(number)
+	if !ask || ok && time.Since(kept.at) < channelGuideFresh {
+		return kept.programmes, nil
+	}
+	programmes, err := c.askProgrammes(ctx, header, number)
+	if err != nil {
+		return kept.programmes, err
+	}
+	c.channelGuides.put(number, programmes)
+	return programmes, nil
+}
+
+func (c *Config) askProgrammes(ctx context.Context, header http.Header, number string) ([]programme, error) {
+	account, id := c.providerAccount(), number
+	if c.merged() {
+		var src *source
+		src, id = c.sourceOf(number)
+		account = src.account
+	}
+	ctx, cancel := context.WithTimeout(ctx, channelGuideTimeout)
+	defer cancel()
+	resp, err := c.upstreamDo(ctx, c.apiClient, account.APIURL("player_api.php", url.Values{"action": {"get_simple_data_table"}, "stream_id": {id}}), header)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close() // nolint: errcheck
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChannelGuideBytes))
+	if err != nil {
+		return nil, withoutURL(err)
+	}
+	return decodeProgrammes(body)
+}
+
+// errNotProgrammes does not repeat the answer, which may name the
+// provider's credentials.
+var errNotProgrammes = errors.New("an answer that is not a channel's programmes")
+
+// decodeProgrammes reads the answer of get_simple_data_table: the
+// programmes to come, in order. Those without their times are left out.
+func decodeProgrammes(body []byte) ([]programme, error) {
+	if bytes.Equal(bytes.TrimSpace(body), []byte("[]")) {
+		return nil, nil // nothing for that channel
+	}
+	var answer struct {
+		Listings json.RawMessage `json:"epg_listings"`
+	}
+	if json.Unmarshal(body, &answer) != nil || answer.Listings == nil {
+		return nil, errNotProgrammes
+	}
+	listings, err := xtream.DecodeList(answer.Listings)
+	if err != nil {
+		return nil, errNotProgrammes
+	}
+
+	now := time.Now()
+	programmes := make([]programme, 0, len(listings))
+	for _, entry := range listings {
+		start, err := strconv.ParseInt(xtream.Text(entry["start_timestamp"]), 10, 64)
+		if err != nil {
+			continue
+		}
+		stop, err := strconv.ParseInt(xtream.Text(entry["stop_timestamp"]), 10, 64)
+		if err != nil || stop <= start || !time.Unix(stop, 0).After(now) {
+			continue
+		}
+		programmes = append(programmes, programme{
+			start:       time.Unix(start, 0).UTC(),
+			stop:        time.Unix(stop, 0).UTC(),
+			title:       plainText(xtream.Text(entry["title"])),
+			description: plainText(xtream.Text(entry["description"])),
+			lang:        xtream.Text(entry["lang"]),
+		})
+	}
+	sort.SliceStable(programmes, func(i, j int) bool { return programmes[i].start.Before(programmes[j].start) })
+	// The same programme may be listed more than once.
+	once := programmes[:0]
+	for _, p := range programmes {
+		if len(once) == 0 || p.start.After(once[len(once)-1].start) {
+			once = append(once, p)
+		}
+	}
+	return once, nil
+}
+
+// plainText decodes a title or description: in base64, but at some providers
+// as it is.
+func plainText(s string) string {
+	if decoded, err := base64.StdEncoding.DecodeString(s); err == nil && utf8.Valid(decoded) {
+		return string(decoded)
+	}
+	return s
+}
+
+// writeChannel writes a channel as the tuner's guide gives them: its name
+// first, then its number.
+func writeChannel(w io.Writer, ch tunerChannel) error {
+	number := html.EscapeString(ch.Number)
+	_, err := io.WriteString(w, `<channel id="`+number+`"><display-name>`+html.EscapeString(ch.Name)+"</display-name><display-name>"+number+"</display-name></channel>\n")
+	return err
+}
+
+// writeProgramme writes a programme as XMLTV.
+func writeProgramme(out *bytes.Buffer, channel string, p programme) {
+	const layout = "20060102150405 -0700"
+	escape := func(s string) { _ = xml.EscapeText(out, []byte(s)) } // a bytes.Buffer does not fail
+	text := func(element, s string) {
+		out.WriteString("<" + element)
+		if p.lang != "" {
+			out.WriteString(` lang="`)
+			escape(p.lang)
+			out.WriteString(`"`)
+		}
+		out.WriteString(">")
+		escape(s)
+		out.WriteString("</" + element + ">")
+	}
+	out.WriteString(`<programme start="` + p.start.Format(layout) + `" stop="` + p.stop.Format(layout) + `" channel="`)
+	escape(channel)
+	out.WriteString(`">`)
+	text("title", p.title)
+	if p.description != "" {
+		text("desc", p.description)
+	}
+	out.WriteString("</programme>\n")
+}

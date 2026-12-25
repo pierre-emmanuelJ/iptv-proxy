@@ -505,7 +505,15 @@ instead: the tuner's port then needs no publishing at all.
   their channel. With an M3U playlist, it is the track's `tvg-chno`, else its
   place in the playlist.
 - The guide at `/guide.xml` names each channel by its tuner number, which is
-  how media servers match a guide to channels.
+  how media servers match a guide to channels. A guide id the provider writes
+  in another case in its guide (`Gulli.fr`, `gulli.fr`) still matches.
+- **A guide with holes is completed.** Some providers' whole guide has
+  nothing for many channels, or stops at the end of the day (Plex shows
+  "Unknown Airing"), when their API has several days for each. With an Xtream
+  account, a channel with less than a day of programmes ahead gets the
+  following ones from there: a few requests at a time, for up to 500
+  channels, whose answers are kept for four hours. Nothing is asked when the
+  guide is complete.
 - **Channel logos in Plex.** Plex's apps are served over HTTPS and refuse a
   logo at a plain `http://` address; many providers have only those. When
   the proxy's own address is HTTPS (`--https`, see

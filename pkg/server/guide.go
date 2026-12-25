@@ -47,13 +47,22 @@ func keeping(kept map[string]bool) channelMap {
 	}
 }
 
+// guideGaps are how the holes of a guide are filled.
+type guideGaps struct {
+	// options see what the guide has, and what it lacks.
+	options []xmltv.Option
+	// fill writes the elements to add, once the guide is read.
+	fill func(w io.Writer) error
+}
+
 // guide sends a guide (XMLTV) as it comes from address: it can weigh
 // hundreds of megabytes. When mapping is given, the channels are sent as the
 // map it returns says, with their programmes. The channels of the guides at
 // others that address does not have are added to it (several sources). With
-// icon, its images get the addresses icon gives (see guideIcons). A guide
+// icon, its images get the addresses icon gives (see guideIcons). With gaps,
+// what the guides lack is added at their end. A guide
 // sent in full is kept under key, compressed, for when the provider fails.
-func (c *Config) guide(ctx *gin.Context, address, key string, mapping func() (channelMap, error), others []string, icon func(string) string) {
+func (c *Config) guide(ctx *gin.Context, address, key string, mapping func() (channelMap, error), others []string, icon func(string) string, gaps *guideGaps) {
 	var channels channelMap
 	if mapping != nil {
 		var err error
@@ -68,6 +77,9 @@ func (c *Config) guide(ctx *gin.Context, address, key string, mapping func() (ch
 	var options []xmltv.Option
 	if icon != nil {
 		options = append(options, xmltv.Icons(icon))
+	}
+	if gaps != nil {
+		options = append(options, gaps.options...)
 	}
 	if (len(others) > 0 || icon != nil) && channels == nil {
 		channels = func(channel string) []string { return []string{channel} }
@@ -124,7 +136,7 @@ func (c *Config) guide(ctx *gin.Context, address, key string, mapping func() (ch
 	record := newRecorder()
 	out := io.MultiWriter(flushWriter{ctx.Writer}, record)
 	switch {
-	case len(others) > 0:
+	case len(others) > 0 || gaps != nil:
 		// A channel is the first source's when it has it, as in the lists.
 		seen := map[string]bool{}
 		first := func(channel string) []string {
@@ -136,6 +148,9 @@ func (c *Config) guide(ctx *gin.Context, address, key string, mapping func() (ch
 				if !c.addGuide(ctx, w, other, channels, seen, options) {
 					keep = false // incomplete
 				}
+			}
+			if gaps != nil {
+				return gaps.fill(w)
 			}
 			return nil
 		}, options...)
