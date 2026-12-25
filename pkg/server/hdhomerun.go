@@ -22,8 +22,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"html"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -76,6 +78,8 @@ type tuner struct {
 	asked   bool
 	count   int
 	hlsOnly bool
+	// again is when to ask again, after a failure
+	again time.Time
 }
 
 // HDHomeRunHandler is the tuner's HTTP API.
@@ -97,10 +101,24 @@ func tunerBase(ctx *gin.Context) string {
 	return "http://" + ctx.Request.Host
 }
 
-// deviceID is the tuner's id: the same settings give the same id.
+// deviceID is the tuner's id: --hdhomerun-id, else the same settings give the
+// same id. It must not change under a media server: Plex takes a tuner under
+// the id it knows and gives it back under the one announced, which leaves the
+// first one busy for good.
 func (c *Config) deviceID() string {
+	if c.HDHomeRunID != "" {
+		return strings.ToUpper(c.HDHomeRunID)
+	}
 	sum := sha256.Sum256([]byte("iptv-proxy tuner\x00" + c.XtreamBaseURL + "\x00" + c.XtreamUser.String() + "\x00" + c.remoteAddress()))
 	return strings.ToUpper(hex.EncodeToString(sum[:4]))
+}
+
+// checkDeviceID tells what is wrong with --hdhomerun-id.
+func checkDeviceID(id string) error {
+	if _, err := hex.DecodeString(id); err != nil || len(id) != 0 && len(id) != 8 {
+		return fmt.Errorf("the HDHomeRun tuner's id must be 8 hexadecimal digits, not %q", id)
+	}
+	return nil
 }
 
 func (c *Config) remoteAddress() string {
@@ -418,17 +436,21 @@ func (c *Config) tunerCount(ctx *gin.Context) int {
 
 // tunerAccount asks the Xtream account, once, how many streams it allows at
 // once (2 when it does not say) and whether it serves live television as
-// HLS only (allowed_output_formats without "ts").
+// HLS only (allowed_output_formats without "ts"). An account that did not
+// answer is asked again: announcing two tuners for good when it allows one
+// stream would have two channels cut each other.
 func (c *Config) tunerAccount(ctx *gin.Context) (count int, hlsOnly bool) {
 	c.tuner.mu.Lock()
-	asked, count, hlsOnly := c.tuner.asked, c.tuner.count, c.tuner.hlsOnly
+	asked, count, hlsOnly := c.tuner.asked || time.Now().Before(c.tuner.again), c.tuner.count, c.tuner.hlsOnly
 	c.tuner.mu.Unlock()
 	if asked {
 		return count, hlsOnly
 	}
 
-	count = defaultTuners
+	count, hlsOnly = defaultTuners, false
+	answered := true
 	if c.XtreamBaseURL != "" {
+		answered = false
 		if status, _, body, err := c.providerGet(ctx, "player_api.php", nil); err == nil && status == http.StatusOK {
 			var login struct {
 				UserInfo struct {
@@ -437,6 +459,7 @@ func (c *Config) tunerAccount(ctx *gin.Context) (count int, hlsOnly bool) {
 				} `json:"user_info"`
 			}
 			if json.Unmarshal(body, &login) == nil {
+				answered = true
 				if n, err := strconv.Atoi(xtream.Text(login.UserInfo.MaxConnections)); err == nil && n > 0 {
 					count = n
 				}
@@ -452,12 +475,21 @@ func (c *Config) tunerAccount(ctx *gin.Context) (count int, hlsOnly bool) {
 		// each source's connections, one for a source that does not say
 		count = 0
 		for _, src := range c.sources {
-			count += max(c.sourceLimit(ctx, src), 1)
+			limit, known := c.sourceLimit(ctx, src)
+			count += max(limit, 1)
+			answered = answered && known
 		}
 	}
 	c.tuner.mu.Lock()
-	c.tuner.asked, c.tuner.count, c.tuner.hlsOnly = true, count, hlsOnly
-	c.tuner.mu.Unlock()
+	defer c.tuner.mu.Unlock()
+	if c.tuner.asked {
+		return c.tuner.count, c.tuner.hlsOnly // answered to another client meanwhile
+	}
+	c.tuner.asked, c.tuner.count, c.tuner.hlsOnly = answered, count, hlsOnly
+	if !answered {
+		log.Printf("[iptv-proxy] tuner: the provider did not say how many streams the account allows, announcing %d until it does", count)
+		c.tuner.again = time.Now().Add(accountRetry)
+	}
 	return count, hlsOnly
 }
 

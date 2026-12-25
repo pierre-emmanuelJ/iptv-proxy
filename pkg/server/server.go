@@ -173,6 +173,9 @@ func NewServer(config *config.ProxyConfig) (*Config, error) {
 		return nil, fmt.Errorf("the HDHomeRun tuner's filters: %w", err)
 	}
 	c.tunerRules = filter.Combine(c.rules, tuner)
+	if err := checkDeviceID(config.HDHomeRunID); err != nil {
+		return nil, err
+	}
 	if err := c.setupFFmpeg(); err != nil {
 		return nil, err
 	}

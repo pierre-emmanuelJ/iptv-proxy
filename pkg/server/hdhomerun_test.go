@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pierre-emmanuelJ/iptv-proxy/pkg/config"
 	"github.com/pierre-emmanuelJ/iptv-proxy/pkg/filter"
@@ -59,6 +60,56 @@ func noCredentials(t *testing.T, what, body string) {
 	if strings.Contains(body, "/"+user+"/") || strings.Contains(body, pass) {
 		t.Errorf("%s: the proxy's credentials are in it:\n%s", what, body)
 	}
+}
+
+// The id Plex knows is kept when the provider changes.
+func TestTunerID(t *testing.T) {
+	p := newProvider(t)
+	tuner := tunerOf(t, p, func(c *config.ProxyConfig) { c.HDHomeRunID = "734b4e0c" })
+	if _, body := get(t, tuner+"/discover.json"); !strings.Contains(body, `"DeviceID":"734B4E0C"`) {
+		t.Errorf("discover.json: %s", body)
+	}
+	if _, body := get(t, tuner+"/device.xml"); !strings.Contains(body, "<serialNumber>734B4E0C</serialNumber>") || !strings.Contains(body, "<UDN>uuid:iptv-proxy-734B4E0C</UDN>") {
+		t.Errorf("device.xml: %s", body)
+	}
+
+	for id, valid := range map[string]bool{"": true, "734B4E0C": true, "734B4E0": false, "734B4E0C00": false, "734B4E0G": false} {
+		if err := checkDeviceID(id); (err == nil) != valid {
+			t.Errorf("%q: %v", id, err)
+		}
+	}
+	if _, err := NewServer(&config.ProxyConfig{HostConfig: &config.HostConfiguration{}, HDHomeRunID: "nope"}); err == nil || !strings.Contains(err.Error(), "8 hexadecimal digits") {
+		t.Errorf("an invalid id: %v", err)
+	}
+}
+
+// What the account allows is announced as soon as it answers, even when it
+// did not the first time.
+func TestTunerCountOnceTheProviderAnswers(t *testing.T) {
+	logs := captureLogs(t)
+	retry := accountRetry
+	accountRetry = 50 * time.Millisecond
+	t.Cleanup(func() { accountRetry = retry })
+	p := newProvider(t)
+	tuner := tunerOf(t, p, func(c *config.ProxyConfig) { c.XtreamUser, c.XtreamPassword = x2User, x2Pass }) // allows one
+
+	p.down.Store(true)
+	for range 2 {
+		if _, body := get(t, tuner+"/discover.json"); !strings.Contains(body, `"TunerCount":2`) {
+			t.Errorf("provider down: %s", body)
+		}
+	}
+	if !strings.Contains(logs.String(), "announcing 2 until it does") {
+		t.Errorf("logs:\n%s", logs.String())
+	}
+	p.down.Store(false)
+	time.Sleep(2 * accountRetry)
+	for range 2 {
+		if _, body := get(t, tuner+"/discover.json"); !strings.Contains(body, `"TunerCount":1`) {
+			t.Errorf("provider back: %s", body)
+		}
+	}
+	noProviderCredentials(t, "logs", logs.String())
 }
 
 func TestTunerDiscovery(t *testing.T) {

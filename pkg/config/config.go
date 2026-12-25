@@ -105,6 +105,9 @@ type ProxyConfig struct {
 	// number of tuners it announces; 0 asks the provider.
 	HDHomeRunPort   int
 	HDHomeRunTuners int
+	// HDHomeRunID is the tuner's id, 8 hexadecimal digits; empty derives it
+	// from the provider's settings.
+	HDHomeRunID string
 	// HDHomeRunFilter keeps the tuner's channels, after the proxy's filters.
 	HDHomeRunFilter filter.Patterns
 	// FFmpeg is the ffmpeg the tuner turns HLS channels into MPEG-TS with:

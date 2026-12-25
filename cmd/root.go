@@ -126,6 +126,7 @@ func proxyConfig(cmd *cobra.Command) (*config.ProxyConfig, error) {
 		ProxyLogos:      viper.GetBool("proxy-logos"),
 		HDHomeRunPort:   viper.GetInt("hdhomerun-port"),
 		HDHomeRunTuners: viper.GetInt("hdhomerun-tuners"),
+		HDHomeRunID:     viper.GetString("hdhomerun-id"),
 		FFmpeg:          viper.GetString("ffmpeg"),
 		HDHomeRunFilter: filter.Patterns{
 			Group:          viper.GetString("hdhomerun-group-regex"),
@@ -287,6 +288,7 @@ func init() {
 	rootCmd.Flags().String("hdhomerun-channel-exclude-regex", "", "Leave out of the tuner the channels whose name matches this regular expression")
 	rootCmd.Flags().String("ffmpeg", "ffmpeg", "ffmpeg the HDHomeRun tuner turns HLS channels into MPEG-TS with, when it is found (the -ffmpeg images have it); \"none\" goes without")
 	rootCmd.Flags().Int("hdhomerun-tuners", 0, "Number of tuners the HDHomeRun tuner announces (default: the connections the Xtream account allows, or the sources together, else 2)")
+	rootCmd.Flags().String("hdhomerun-id", "", "Id of the HDHomeRun tuner, 8 hexadecimal digits: set the previous one after changing provider or account, so that Plex still recognizes the tuner (default: derived from the provider's settings)")
 	rootCmd.Flags().Bool("proxy-logos", false, "Serve the logos and covers of playlists, of the Xtream API and of the guides through the proxy, so that players reach no other host")
 	rootCmd.Flags().String("status-password", "", "Password of a read-only status page at /status (streams being watched, sources, tuner); no page without it")
 	rootCmd.Flags().Bool("no-stream-sharing", false, "Open one provider connection per client for a live stream, instead of sharing one between the clients watching it")
