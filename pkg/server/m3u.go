@@ -77,10 +77,95 @@ type m3uAudience struct {
 // trackKey names a track in the proxy's addresses. It is derived from the
 // provider's address, so that a track keeps its address on the proxy when
 // the playlist is read again or the proxy restarts, wherever it moves in the
-// playlist.
+// playlist. What authorizes the address is left out: providers renew it.
 func trackKey(address string) string {
+	return fullTrackKey(withoutAuthorization(address))
+}
+
+// fullTrackKey names a track by its whole address.
+func fullTrackKey(address string) string {
 	sum := sha256.Sum256([]byte(address))
 	return hex.EncodeToString(sum[:8])
+}
+
+// authorizationParameters are the query parameters, in lower case, that
+// signed and token addresses are authorized with, and that change when they
+// are renewed. Those that begin with x-amz- or x-goog- are too.
+var authorizationParameters = map[string]bool{
+	// CloudFront
+	"policy": true, "signature": true, "key-pair-id": true,
+	// S3, Google Cloud Storage
+	"awsaccesskeyid": true, "googleaccessid": true,
+	// Akamai
+	"hdnts": true, "hdnea": true, "hdntl": true, "__token__": true, "__gda__": true,
+	// Wowza, Nimble
+	"wowzatokenhash": true, "wowzatokenstarttime": true, "wowzatokenendtime": true, "wmsauthsign": true,
+	// others
+	"token": true, "access_token": true, "auth_token": true, "authtoken": true, "auth": true,
+	"auth_key": true, "jwt": true, "sig": true, "sign": true, "hmac": true,
+	"expires": true, "expire": true, "expiry": true, "exp": true,
+}
+
+// withoutAuthorization is an address without its authorization parameters.
+// Whatever else it holds is kept as it is written, in its order.
+func withoutAuthorization(address string) string {
+	base, query, found := strings.Cut(address, "?")
+	if !found {
+		return address
+	}
+	query, fragment, hasFragment := strings.Cut(query, "#")
+	var kept []string
+	dropped := false
+	for _, parameter := range strings.Split(query, "&") {
+		name, _, _ := strings.Cut(parameter, "=")
+		name = strings.ToLower(name)
+		if authorizationParameters[name] || strings.HasPrefix(name, "x-amz-") || strings.HasPrefix(name, "x-goog-") {
+			dropped = true
+			continue
+		}
+		kept = append(kept, parameter)
+	}
+	if !dropped {
+		return address
+	}
+	if len(kept) > 0 {
+		base += "?" + strings.Join(kept, "&")
+	}
+	if hasFragment {
+		base += "#" + fragment
+	}
+	return base
+}
+
+// ambiguousKeys are the track keys several addresses of the playlist have:
+// they only differ by what authorizes them, and are named in full.
+func ambiguousKeys(tracks []m3u.Track) map[string]bool {
+	addresses := map[string]string{} // by key, those with something left out
+	for _, track := range tracks {
+		if withoutAuthorization(track.URI) != track.URI {
+			addresses[trackKey(track.URI)] = track.URI
+		}
+	}
+	if len(addresses) == 0 {
+		return nil // as most playlists
+	}
+	ambiguous := map[string]bool{}
+	for _, track := range tracks {
+		key := trackKey(track.URI)
+		if address, ok := addresses[key]; ok && address != track.URI {
+			ambiguous[key] = true
+		}
+	}
+	return ambiguous
+}
+
+// keyOf is the key of a track in a playlist with those ambiguous keys.
+func keyOf(address string, ambiguous map[string]bool) string {
+	key := trackKey(address)
+	if ambiguous[key] {
+		return fullTrackKey(address)
+	}
+	return key
 }
 
 // loadM3U reads the provider's playlist and makes it the one served.
@@ -98,8 +183,9 @@ func (c *Config) loadM3U(ctx context.Context) error {
 		guide:     c.m3uGuide(playlist.Header),
 		next:      time.Now().Add(time.Duration(c.M3UCacheExpiration) * time.Hour),
 	}
+	ambiguous := ambiguousKeys(playlist.Tracks)
 	for _, u := range c.users {
-		kept, body := c.proxify(playlist, false, u)
+		kept, body := c.proxify(playlist, false, u, ambiguous)
 		state.bodies[u.name.String()] = body
 
 		audience := u.rules.String()
@@ -108,7 +194,13 @@ func (c *Config) loadM3U(ctx context.Context) error {
 		}
 		a := &m3uAudience{tracks: make(map[string]string, len(kept.Tracks)), guideIDs: map[string]bool{}}
 		for _, track := range kept.Tracks {
-			a.tracks[trackKey(track.URI)] = track.URI
+			key := keyOf(track.URI, ambiguous)
+			a.tracks[key] = track.URI
+			if full := fullTrackKey(track.URI); full != key {
+				// The address the proxy gave before v4.9.0: players keep it
+				// until the provider renews the track's.
+				a.tracks[full] = track.URI
+			}
 			if !u.rules.Active() {
 				continue // the guide is only filtered with the playlist
 			}

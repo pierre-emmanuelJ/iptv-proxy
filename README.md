@@ -235,7 +235,12 @@ the previous playlist is kept.
 
 A track's address on the proxy is derived from its address at the provider:
 it stays the same when the playlist is read again, wherever the track moves
-in it, and from one start of the proxy to the next.
+in it, and from one start of the proxy to the next. It also stays the same
+when the provider renews what authorizes the address: the parameters of
+signed addresses (`Policy`, `Signature`, `Key-Pair-Id`, `X-Amz-...`) and
+those named `token`, `expires`, `auth` and the like do not count, unless
+nothing else tells two tracks of the playlist apart. The proxy uses the new
+ones once it has read the playlist again (`--m3u-cache-expiration`).
 
 The provider's playlist:
 

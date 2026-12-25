@@ -61,7 +61,7 @@ func (c *Config) cachedPlaylist(key string, u *proxyUser, build func() (*m3u.Pla
 		}
 		return nil, err
 	}
-	_, body := c.proxify(playlist, true, u)
+	_, body := c.proxify(playlist, true, u, nil)
 	c.m3uCache[key] = cachedM3U{body: body, at: time.Now()}
 
 	return body, nil

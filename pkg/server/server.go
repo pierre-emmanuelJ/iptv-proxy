@@ -341,7 +341,7 @@ func (c *Config) loadPlaylist(ctx context.Context, source, userAgent string) (*m
 // playlist as clients get it: the same lines, each address replaced by the
 // proxy's, and nothing else naming the provider. A track the filters leave
 // out, or with an unusable address, is dropped from both.
-func (c *Config) proxify(playlist *m3u.Playlist, fromXtream bool, u *proxyUser) (*m3u.Playlist, []byte) {
+func (c *Config) proxify(playlist *m3u.Playlist, fromXtream bool, u *proxyUser, ambiguous map[string]bool) (*m3u.Playlist, []byte) {
 	kept := &m3u.Playlist{Header: playlist.Header, Tracks: make([]m3u.Track, 0, len(playlist.Tracks))}
 	out := &m3u.Playlist{Header: c.hideProvider(playlist.Header, fromXtream, u), Tracks: make([]m3u.Track, 0, len(playlist.Tracks))}
 	if !fromXtream {
@@ -352,7 +352,7 @@ func (c *Config) proxify(playlist *m3u.Playlist, fromXtream bool, u *proxyUser) 
 		if u.rules.Active() && !keepTrack(track, u.rules) {
 			continue
 		}
-		uri, err := c.replaceURL(track.URI, fromXtream, u)
+		uri, err := c.replaceURL(track.URI, fromXtream, u, ambiguous)
 		if err != nil {
 			log.Printf("[iptv-proxy] ERROR: track %q dropped: invalid address", track.Name())
 			continue
@@ -424,8 +424,8 @@ func (c *Config) hiddenAccount() xtream.Account {
 
 // replaceURL returns the proxy's address of a track: the same path with the
 // proxy's credentials for an Xtream stream, else
-// "<custom-id>/<user>/<password>/<track key>/<file name>".
-func (c *Config) replaceURL(uri string, xtream bool, u *proxyUser) (string, error) {
+// "<custom-id>/<user>/<password>/<track key>/<file name>" (see ambiguousKeys).
+func (c *Config) replaceURL(uri string, xtream bool, u *proxyUser, ambiguous map[string]bool) (string, error) {
 	oriURL, err := url.Parse(uri)
 	if err != nil {
 		return "", err
@@ -440,7 +440,7 @@ func (c *Config) replaceURL(uri string, xtream bool, u *proxyUser) (string, erro
 			1,
 		)
 	} else {
-		uriPath = path.Join("/", c.endpointAntiColision, u.name.PathEscape(), u.password.PathEscape(), trackKey(uri), path.Base(uriPath))
+		uriPath = path.Join("/", c.endpointAntiColision, u.name.PathEscape(), u.password.PathEscape(), keyOf(uri, ambiguous), path.Base(uriPath))
 	}
 
 	base, err := url.Parse(c.proxyBaseURL())
