@@ -323,7 +323,7 @@ func (c *Config) tunerStream(ctx *gin.Context) {
 	}
 
 	candidates := c.tunerCandidates(ctx, ch)
-	c.streamLiveFrom(ctx, candidates[0].url, c.openFirstAs(candidates, c.remuxHLS))
+	c.streamLiveTo(ctx, newPictureWriter(flushWriter{ctx.Writer}), candidates[0].url, c.openFirstAs(candidates, c.remuxHLS))
 }
 
 // tunerCandidates are where a channel can be read: its own stream, then the

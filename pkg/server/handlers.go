@@ -78,6 +78,11 @@ type opener func(ctx context.Context, header http.Header) (*http.Response, error
 
 // streamLiveFrom serves a live stream opened by open, shared under key.
 func (c *Config) streamLiveFrom(ctx *gin.Context, key string, open opener) {
+	c.streamLiveTo(ctx, flushWriter{ctx.Writer}, key, open)
+}
+
+// streamLiveTo is streamLiveFrom, a shared stream being written to out.
+func (c *Config) streamLiveTo(ctx *gin.Context, out io.Writer, key string, open opener) {
 	// A range is a request for a part of a file: not live television.
 	if r := ctx.Request.Header.Get("Range"); c.NoStreamSharing || (r != "" && r != "bytes=0-") {
 		c.streamFrom(ctx, open)
@@ -113,9 +118,13 @@ func (c *Config) streamLiveFrom(ctx *gin.Context, key string, open opener) {
 		select {
 		case chunk, ok := <-sub.C:
 			if !ok {
-				return // the provider is gone for good, or this client is too slow
+				// the provider is gone for good, or this client is too slow
+				if held, ok := out.(*pictureWriter); ok {
+					_ = held.Flush()
+				}
+				return
 			}
-			if _, err := (flushWriter{ctx.Writer}).Write(chunk); err != nil {
+			if _, err := out.Write(chunk); err != nil {
 				return
 			}
 		case <-gone:
