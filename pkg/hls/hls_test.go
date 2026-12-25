@@ -113,6 +113,36 @@ func TestRewriteWhenWrapDeclines(t *testing.T) {
 	}
 }
 
+func TestBestVariant(t *testing.T) {
+	const small = "#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360\nsmall.m3u8\n"
+	const large = "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=9,BANDWIDTH=4000000,CODECS=\"avc1.64002A,mp4a.40.2\",RESOLUTION=1920x1080,AUDIO=\"a\"\nlarge.m3u8\n"
+	tests := map[string]struct {
+		playlist string
+		want     int
+		ok       bool
+	}{
+		"the best is last":             {"#EXTM3U\n" + small + large, 1, true},
+		"the best is first":            {"#EXTM3U\n" + large + small, 0, true},
+		"one quality":                  {"#EXTM3U\n" + small, 0, true},
+		"the same twice":               {"#EXTM3U\n" + small + large + large, 1, true},
+		"line endings and blank lines": {strings.ReplaceAll("#EXTM3U\n"+small+"\n"+large, "\n", "\r\n"), 1, true},
+		"a comment before the address": {"#EXTM3U\n" + small + "#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1280x720\n# note\nhd.m3u8\n", 1, true},
+		"picture before bandwidth":     {"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=640x360\na\n" + large, 1, true},
+		"same picture, more bandwidth": {"#EXTM3U\n" + small + "#EXT-X-STREAM-INF:BANDWIDTH=950000,RESOLUTION=640x360\nb\n", 1, true},
+		"average is not the bandwidth": {"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2\na\n#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=5,BANDWIDTH=1\nb\n", 0, true},
+		"sound alone is not preferred": {"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9000000,CODECS=\"mp4a.40.2\"\naudio.m3u8\n" + small, 1, true},
+		"other renditions":             {"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"a.m3u8\"\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=1,RESOLUTION=3840x2160,URI=\"i.m3u8\"\n" + small + large, 1, true},
+		"no address":                   {"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n", -1, false},
+		"segments":                     {"#EXTM3U\n#EXTINF:4,\nseg.ts\n", -1, false},
+		"empty":                        {"", -1, false},
+	}
+	for name, test := range tests {
+		if got, ok := BestVariant([]byte(test.playlist)); got != test.want || ok != test.ok {
+			t.Errorf("%s: %d, %v, want %d, %v", name, got, ok, test.want, test.ok)
+		}
+	}
+}
+
 func FuzzRewrite(f *testing.F) {
 	f.Add("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\nseg.ts\r\n", "http://h/a/b.m3u8")
 	f.Add("#EXTM3U\r\n\r\n#EXT-X-MAP:URI=\"\nx", "https://h/")

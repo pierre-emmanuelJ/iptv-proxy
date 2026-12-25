@@ -540,7 +540,8 @@ instead: the tuner's port then needs no publishing at all.
   an `-ffmpeg` image (see [Docker images](#docker-images)), or have
   `ffmpeg` in the `PATH` of the binary. ffmpeg then reads the HLS stream and
   writes it as MPEG-TS, without encoding it again; viewers of a channel
-  share one ffmpeg. Without ffmpeg, such a channel is passed on as a
+  share one ffmpeg. Of a channel offered in several qualities, the best one
+  is played. Without ffmpeg, such a channel is passed on as a
   playlist, which media servers do not play.
 - Plex begins playing three seconds before the end of what it recorded, and
   gives up ("Recording failed. Please check your tuner or antenna") when the
