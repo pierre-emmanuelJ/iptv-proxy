@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -294,5 +295,90 @@ func TestTunerGuideRefreshed(t *testing.T) {
 		if err != nil || len(got) != 1 || got[0].title != want {
 			t.Errorf("an answer %s old: %v, %v, want %s", age, got, err, want)
 		}
+	}
+}
+
+// The channels the last guide lacked programmes for are asked again while
+// the provider's guide is still being read.
+func TestTunerGuideAskedAhead(t *testing.T) {
+	fresh := channelGuideFresh
+	channelGuideFresh = 0
+	t.Cleanup(func() { channelGuideFresh = fresh })
+
+	p := newProvider(t)
+	p.ownGuide = guideOf(2, "one.fr")
+	calls := make(chan string, 100)
+	p.table = func(stream string) (int, string) {
+		calls <- stream
+		return http.StatusOK, table(listing("Later "+stream, 3, 4))
+	}
+	reads, ahead := 0, false
+	p.guideHeld = func() {
+		if reads++; reads == 1 {
+			return // nothing is known to lack yet
+		}
+		for len(calls) > 0 {
+			<-calls // those of the first guide
+		}
+		select {
+		case <-calls:
+			ahead = true
+		case <-time.After(5 * time.Second):
+		}
+	}
+	tuner := tunerOf(t, p, nil)
+	first := guideFrom(t, tuner)
+	if !strings.Contains(first, "Later 1") {
+		t.Fatalf("not completed:\n%s", first)
+	}
+	if second := guideFrom(t, tuner); second != first {
+		t.Errorf("another guide the second time:\n%s", second)
+	}
+	if !ahead {
+		t.Error("the API is only asked once the provider's guide is read")
+	}
+}
+
+// An API too slow to answer in time does not hold the guide: it gets the
+// last answers, and the channels never answered go without.
+func TestTunerGuideInTime(t *testing.T) {
+	logs := captureLogs(t)
+	fresh, budget, least := channelGuideFresh, channelGuideBudget, channelGuideLeast
+	channelGuideFresh = 0
+	t.Cleanup(func() { channelGuideFresh, channelGuideBudget, channelGuideLeast = fresh, budget, least })
+
+	p := newProvider(t)
+	p.ownGuide = guideOf(2, "one.fr")
+	for i := 10; i < 60; i++ {
+		p.moreStreams += `,{"name":"C","stream_id":` + strconv.Itoa(i) + `,"category_id":"10","epg_channel_id":"c` + strconv.Itoa(i) + `.fr"}`
+	}
+	var slow atomic.Bool
+	released := make(chan struct{})
+	t.Cleanup(func() { close(released) }) // before the provider closes
+	p.table = func(stream string) (int, string) {
+		if slow.Load() {
+			<-released
+		}
+		return http.StatusOK, table(listing("Later "+stream, 3, 4))
+	}
+	tuner := tunerOf(t, p, nil)
+	full := guideFrom(t, tuner)
+
+	slow.Store(true)
+	channelGuideBudget, channelGuideLeast = 300*time.Millisecond, 200*time.Millisecond
+	begin := time.Now()
+	if guide := guideFrom(t, tuner); guide != full {
+		t.Errorf("the last answers are not used:\n%s", guide)
+	}
+	if took := time.Since(begin); took > 5*time.Second {
+		t.Errorf("the guide took %s", took)
+	}
+	if got := logs.String(); !strings.Contains(got, "no time left") || strings.Contains(got, "API failed") {
+		t.Errorf("logs:\n%s", got)
+	}
+
+	// a proxy just started has no last answers
+	if guide := guideFrom(t, tunerOf(t, p, nil)); strings.Contains(guide, "Later") || !strings.Contains(guide, "From the guide") {
+		t.Errorf("guide without answers:\n%s", guide)
 	}
 }
