@@ -73,6 +73,11 @@ type provider struct {
 	// gzipAPI makes the API answer gzip, whatever the request accepts, as
 	// some providers do.
 	gzipAPI atomic.Bool
+	// ownGuide, when set, is the guide instead of providerGuide;
+	// moreStreams are entries added to the live streams, each after a comma.
+	ownGuide, moreStreams string
+	// table answers get_simple_data_table for a stream, with a status.
+	table func(stream string) (int, string)
 	// hlsDir is served at /hlsfiles/, and live channel 1 as HLS
 	// (/live/xuser/xpass/1.m3u8) redirects to its index.m3u8.
 	hlsDir string
@@ -89,6 +94,9 @@ func (p *provider) hit(r *http.Request) {
 // guide is the provider's guide, with images when icons is set: a logo over
 // http, a picture over https, one inlined.
 func (p *provider) guide() string {
+	if p.ownGuide != "" {
+		return p.ownGuide
+	}
 	if !p.icons.Load() {
 		return providerGuide
 	}
@@ -270,7 +278,15 @@ func newProvider(t *testing.T) *provider {
 			if r.URL.Query().Get("username") == x2User {
 				fmt.Fprint(w, `,{"num":5,"name":"Local news","stream_id":5,"category_id":"11","category_ids":[11,20]}`)
 			}
-			fmt.Fprint(w, `]`)
+			fmt.Fprint(w, p.moreStreams+`]`)
+		case "get_simple_data_table":
+			if p.table == nil {
+				fmt.Fprint(w, `{"epg_listings":[]}`)
+				return
+			}
+			status, answer := p.table(r.URL.Query().Get("stream_id"))
+			w.WriteHeader(status)
+			fmt.Fprint(w, answer)
 		case "get_vod_categories":
 			fmt.Fprint(w, `[{"category_id":"30","category_name":"Films"}]`)
 		case "get_vod_streams":

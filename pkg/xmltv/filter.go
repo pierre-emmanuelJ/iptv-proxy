@@ -31,11 +31,15 @@ import (
 	"html"
 	"io"
 	"regexp"
+	"time"
 )
 
 // maxElement bounds one <channel> or <programme> element (an icon may be
 // inlined).
 const maxElement = 16 << 20
+
+// maxHeld bounds what Spares holds until the end of a guide.
+const maxHeld = 64 << 20
 
 // ErrElementTooLarge is returned for an element larger than any real guide
 // has.
@@ -48,6 +52,12 @@ var elements = map[string]*regexp.Regexp{
 	"programme": regexp.MustCompile(`\schannel\s*=\s*(?:"([^"]*)"|'([^']*)')`),
 }
 
+// programmeTimes find when a programme ends and starts.
+var programmeTimes = []*regexp.Regexp{
+	regexp.MustCompile(`\sstop\s*=\s*["']\s*(\d{12,14})\s*([+-]\d{4})?`),
+	regexp.MustCompile(`\sstart\s*=\s*["']\s*(\d{12,14})\s*([+-]\d{4})?`),
+}
+
 // iconSource finds the address of the images of an element: <icon src=...>.
 var iconSource = regexp.MustCompile(`<icon\s[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 
@@ -55,13 +65,117 @@ var iconSource = regexp.MustCompile(`<icon\s[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^'
 type Option func(*copying)
 
 type copying struct {
-	icon func(address string) string
+	icon       func(address string) string
+	programmes func(id string, stop time.Time)
+	spares     *spares
 }
 
 // Icons gives the images of the guide (channel logos, programme pictures)
 // the addresses icon returns for theirs.
 func Icons(icon func(address string) string) Option {
 	return func(c *copying) { c.icon = icon }
+}
+
+// Programmes calls seen for each programme written, with the id its channel
+// was given and when it ends: when it starts, for a programme that does not
+// say its end, and the zero time when it says neither.
+func Programmes(seen func(id string, stop time.Time)) Option {
+	return func(c *copying) { c.programmes = seen }
+}
+
+// Spares gives channels a second choice: ids returns the ids a channel of
+// the guide can stand in for (the same name in another case, say). An id
+// that got no programme of its own by the end of the guide gets those of the
+// first channel standing in for it, written before the guide's end tag. The
+// option remembers what each id got: with several guides, it is given to
+// each copy.
+func Spares(ids func(channel string) []string) Option {
+	s := &spares{ids: ids, own: map[spareKey]bool{}, held: map[spareKey]*heldElements{}, stoodIn: map[spareKey]bool{}}
+	return func(c *copying) { c.spares = s }
+}
+
+// spareKey is what an id lacks or has: its <channel>, or its <programme>s.
+type spareKey struct{ element, id string }
+
+// spares are the elements held for ids that may lack theirs.
+type spares struct {
+	ids  func(channel string) []string
+	own  map[spareKey]bool
+	held map[spareKey]*heldElements
+	// stoodIn are those that got another channel's: a guide read later does
+	// not add its own to them.
+	stoodIn map[spareKey]bool
+	// order is the ids' elements as they were first held, size what they
+	// weigh.
+	order []spareKey
+	size  int
+}
+
+type heldElements struct {
+	channel  string // the one standing in
+	elements bytes.Buffer
+	stops    []time.Time
+}
+
+// had notes that an id has an element of its own: it needs no other.
+func (s *spares) had(element, id string) {
+	key := spareKey{element, id}
+	if s.own[key] {
+		return
+	}
+	s.own[key] = true
+	if h := s.held[key]; h != nil {
+		s.size -= h.elements.Len()
+		delete(s.held, key)
+	}
+}
+
+// hold keeps an element for the ids its channel can stand in for.
+func (s *spares) hold(element []byte, startTag int, name, channel string) {
+	for _, id := range s.ids(channel) {
+		key := spareKey{name, id}
+		if s.own[key] || s.size > maxHeld {
+			continue
+		}
+		h := s.held[key]
+		if h == nil {
+			h = &heldElements{channel: channel}
+			s.held[key] = h
+			s.order = append(s.order, key)
+		}
+		if h.channel != channel {
+			continue
+		}
+		before := h.elements.Len()
+		_ = writeAs(&h.elements, element, startTag, name, id) // a bytes.Buffer does not fail
+		h.elements.WriteByte('\n')
+		s.size += h.elements.Len() - before
+		if name == "programme" {
+			h.stops = append(h.stops, stopOf(element[:startTag]))
+		}
+	}
+}
+
+// release writes what is held for the ids that got nothing of their own.
+func (s *spares) release(w *bufio.Writer, programmes func(id string, stop time.Time)) error {
+	for _, key := range s.order {
+		h := s.held[key]
+		if h == nil {
+			continue
+		}
+		if _, err := w.Write(h.elements.Bytes()); err != nil {
+			return err
+		}
+		if programmes != nil {
+			for _, stop := range h.stops {
+				programmes(key.id, stop)
+			}
+		}
+		s.had(key.element, key.id)
+		s.stoodIn[key] = true
+	}
+	s.order = nil
+	return nil
 }
 
 // Filter copies the guide from src to dst without the channels keep
@@ -110,6 +224,7 @@ func copyGuide(dst io.Writer, src io.Reader, ids func(channel string) []string, 
 	// After an element left out, the blanks that followed it go too: the
 	// guide keeps its layout.
 	skipBlank := false
+	ended := false
 
 	for {
 		text, err := r.ReadSlice('<')
@@ -130,6 +245,11 @@ func copyGuide(dst io.Writer, src io.Reader, ids func(channel string) []string, 
 			if _, err := w.Write(text); err != nil {
 				return err
 			}
+			if elementsOnly && how.spares != nil {
+				if err := how.spares.release(w, how.programmes); err != nil {
+					return err
+				}
+			}
 			return w.Flush()
 		case err != nil:
 			return err
@@ -142,11 +262,18 @@ func copyGuide(dst io.Writer, src io.Reader, ids func(channel string) []string, 
 		}
 
 		name := tagName(r)
-		if more != nil && isEndOfGuide(r) {
-			if err := more(w); err != nil {
-				return err
+		if !elementsOnly && !ended && isEndOfGuide(r) {
+			ended = true
+			if how.spares != nil {
+				if err := how.spares.release(w, how.programmes); err != nil {
+					return err
+				}
 			}
-			more = nil
+			if more != nil {
+				if err := more(w); err != nil {
+					return err
+				}
+			}
 		}
 		switch {
 		case elementsOnly && opaque(r) != "":
@@ -161,14 +288,27 @@ func copyGuide(dst io.Writer, src io.Reader, ids func(channel string) []string, 
 				element = withIcons(element, how.icon)
 			}
 			if err == nil {
-				to := ids(channelOf(element[:startTag], name))
+				channel := channelOf(element[:startTag], name)
+				to := ids(channel)
 				for i, id := range to {
+					if how.spares != nil && how.spares.stoodIn[spareKey{name, id}] {
+						continue
+					}
 					if i > 0 {
 						err = w.WriteByte('\n')
 					}
 					if err == nil {
 						err = writeAs(w, element, startTag, name, id)
 					}
+					if how.programmes != nil && name == "programme" {
+						how.programmes(id, stopOf(element[:startTag]))
+					}
+					if how.spares != nil {
+						how.spares.had(name, id)
+					}
+				}
+				if how.spares != nil {
+					how.spares.hold(element, startTag, name, channel)
 				}
 				if elementsOnly && len(to) > 0 && err == nil {
 					err = w.WriteByte('\n')
@@ -186,8 +326,15 @@ func copyGuide(dst io.Writer, src io.Reader, ids func(channel string) []string, 
 	}
 }
 
+// elementWriter is where elements are written. Its first error stays, as a
+// bufio.Writer's, or it has none, as a bytes.Buffer.
+type elementWriter interface {
+	io.Writer
+	io.StringWriter
+}
+
 // writeAs writes an element under the channel id given.
-func writeAs(w *bufio.Writer, element []byte, startTag int, name, id string) error {
+func writeAs(w elementWriter, element []byte, startTag int, name, id string) error {
 	m := elements[name].FindSubmatchIndex(element[:startTag])
 	if m == nil {
 		_, err := w.Write(element) // no channel to rename
@@ -412,4 +559,23 @@ func channelOf(startTag []byte, name string) string {
 		value = m[2]
 	}
 	return html.UnescapeString(string(value))
+}
+
+// stopOf reads when a programme ends from its start tag: when it starts, if
+// it does not say its end. A time without an offset is UTC.
+func stopOf(startTag []byte) time.Time {
+	for _, field := range programmeTimes {
+		m := field.FindSubmatch(startTag)
+		if m == nil {
+			continue
+		}
+		digits, offset := string(m[1]), string(m[2])
+		if offset == "" {
+			offset = "+0000"
+		}
+		if at, err := time.Parse("20060102150405"[:len(digits)]+"-0700", digits+offset); err == nil {
+			return at
+		}
+	}
+	return time.Time{}
 }

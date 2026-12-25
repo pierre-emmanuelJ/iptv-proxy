@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 const guide = `<?xml version="1.0" encoding="UTF-8"?>
@@ -256,5 +257,105 @@ func TestIcons(t *testing.T) {
 	}
 	if strings.Count(out.String(), `src="x"`)+strings.Count(out.String(), `src='x'`) != 4 {
 		t.Errorf("elements:\n%s", out.String())
+	}
+}
+
+// otherCase stands channels in for those written in another case.
+func otherCase(wanted ...string) Option {
+	return Spares(func(channel string) []string {
+		var ids []string
+		for _, id := range wanted {
+			if id != channel && strings.EqualFold(id, channel) {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	})
+}
+
+func only(wanted ...string) func(string) []string {
+	return func(channel string) []string {
+		for _, id := range wanted {
+			if id == channel {
+				return []string{id}
+			}
+		}
+		return nil
+	}
+}
+
+func TestSpares(t *testing.T) {
+	// a: only written "A"; b: listed, its programmes under "B"; c: both have
+	// programmes, its own come last; d: two others, the first one stands in
+	doc := `<tv>
+<channel id="A"><display-name>A</display-name></channel>
+<channel id="b"/>
+<channel id="B"/>
+<programme stop="20260101000000 +0000" channel="A"/>
+<programme channel="B"/>
+<programme channel="C"/>
+<programme channel="c"/>
+<programme start="1" channel="dD"/>
+<programme start="2" channel="DD"/>
+<programme start="3" channel="dD"/>
+</tv>`
+	want := `<tv>
+<channel id="b"/>
+<programme channel="c"/>
+<channel id="a"><display-name>A</display-name><display-name>a</display-name></channel>
+<programme stop="20260101000000 +0000" channel="a"/>
+<programme channel="b"/>
+<programme start="1" channel="dd"/>
+<programme start="3" channel="dd"/>
+</tv>`
+	ids := []string{"a", "b", "c", "dd"}
+	var out bytes.Buffer
+	stops := map[string][]time.Time{}
+	seen := Programmes(func(id string, stop time.Time) { stops[id] = append(stops[id], stop) })
+	if err := Map(&out, strings.NewReader(doc), only(ids...), otherCase(ids...), seen); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != want {
+		t.Errorf("got:\n%s\nwant:\n%s", out.String(), want)
+	}
+	if len(stops["a"]) != 1 || !stops["a"][0].Equal(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) || len(stops["b"]) != 1 || len(stops["c"]) != 1 || len(stops["dd"]) != 2 {
+		t.Errorf("programmes seen: %v", stops)
+	}
+
+	if err := Map(failingWriter{}, strings.NewReader(doc), only(ids...), otherCase(ids...)); err == nil {
+		t.Error("a client gone is an error")
+	}
+}
+
+// With several guides, a channel another stood in for does not get its own
+// programmes from the next guide on top.
+func TestSparesOfSeveralGuides(t *testing.T) {
+	spares := otherCase("a", "b")
+	var out bytes.Buffer
+	err := Merge(&out, strings.NewReader(`<tv><programme start="1" channel="A"/></tv>`), only("a", "b"), func(w io.Writer) error {
+		return Elements(w, strings.NewReader(`<tv><programme start="2" channel="a"/><programme start="3" channel="B"/></tv>`), only("a", "b"), spares)
+	}, spares)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "<tv><programme start=\"1\" channel=\"a\"/>\n<programme start=\"3\" channel=\"b\"/>\n</tv>"
+	if got := strings.ReplaceAll(out.String(), "\n\n", "\n"); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestStopOf(t *testing.T) {
+	at := time.Date(2026, 12, 25, 20, 10, 0, 0, time.UTC)
+	for tag, want := range map[string]time.Time{
+		`<programme start="20261225200000 +0000" stop="20261225211000 +0100" channel="a">`: at,
+		`<programme stop='20261225201000' channel="a">`:                                    at, // no offset
+		`<programme stop="202612252010 +0000" channel="a">`:                                at, // no seconds
+		`<programme start="20261225211000 +0100" channel="a">`:                             at, // no end
+		`<programme stop="20269925211000 +0100" channel="a">`:                              {},
+		`<programme channel="a">`:                                                          {},
+	} {
+		if got := stopOf([]byte(tag)); !got.Equal(want) {
+			t.Errorf("%s: %v, want %v", tag, got, want)
+		}
 	}
 }

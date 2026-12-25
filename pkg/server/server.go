@@ -105,6 +105,9 @@ type Config struct {
 
 	// tuner is the HDHomeRun tuner's state.
 	tuner tuner
+	// channelGuides are the programmes the provider's API gave for the
+	// tuner's channels.
+	channelGuides channelGuides
 	// ffmpeg is the path of the ffmpeg the tuner remuxes HLS with, or "";
 	// ffmpegWait how long it may take to give its first bytes.
 	ffmpeg     string
