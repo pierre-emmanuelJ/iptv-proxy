@@ -15,7 +15,7 @@ jobs:
     - name: Formatting
       run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
     - name: Lint
-      uses: golangci/golangci-lint-action@v9
+      uses: golangci/golangci-lint-action@v10
       with:
         version: latest
     - name: ffmpeg, for the tests of the tuner's HLS channels
